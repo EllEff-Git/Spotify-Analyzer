@@ -1,4 +1,4 @@
-import zipfile, os, json, datetime, time, ast, easygui, sys, openpyxl, random
+import zipfile, os, json, datetime, time, ast, sys, openpyxl, random, threading
 # Required for operation (file manipulation, selection, saving, etc)
 import pandas as pd
 # Required for value/file manipulation
@@ -12,10 +12,11 @@ from matplotlib.backend_bases import MouseEvent
 from matplotlib.ticker import StrMethodFormatter
 from matplotlib.container import BarContainer
 # Required for charting
-from collections import Counter
+from collections import Counter, deque
 # Required for user-config optional data counting
 import requests
-from typing import Any
+from typing import Any, Callable
+# Required for type-hinting
 from matplotlib.text import Text
 # Required for obsessively adding type clarifications to functions
 from PyQt6.QtCore import *
@@ -60,6 +61,8 @@ configFolderPath = os.path.join(os.environ["LOCALAPPDATA"], "SHA")
 """The folder path that should contain all the configuration files"""
 shaConfigPath = os.path.join(configFolderPath, "SHA.json")
 """The filepath to the SHA configuration file"""
+shaColorConfigPath = os.path.join(configFolderPath, "SHAcolors.json")
+"""The filepath to the SHA color configuration file"""
 
 finalCsvPath = os.path.join(configFolderPath, "SHA.csv")
 """The filepath to the finalised CSV file"""
@@ -104,9 +107,6 @@ else:
 
 if not os.path.exists(fontFolderPath):
 # if the font folder doesn't exist yet
-    print(f"{timestamper()} | Added fonts folder in the configuration folder\n"
-        f"{timestamper()} | If you'd like to use a custom font for the charts, place a font file (.otf or .ttf) in the '%localappdata%/SHA/fonts' folder\n"
-        f"{timestamper()} | You can easily access the folder by clicking the '...' button in the starter window")
     os.makedirs(fontFolderPath, exist_ok=True)
     # forms the font directory (and the directories before it)
 
@@ -123,10 +123,6 @@ if len(fontList) > 0:
 # if there's at least 1 font file
     try:
     # a lot of things could blow up here, thus try/except
-        if len(fontList) > 1:
-        # more than 1 font in folder
-            print(f"{timestamper()} | More than one font file found, trying to use first one...")
-            # user inform
         fontPath = Path(os.path.join(fontFolderPath, fontList[0]))
         # gets the 0th element in the folder
         font_manager.fontManager.addfont(fontPath)
@@ -135,12 +131,10 @@ if len(fontList) > 0:
         # gets the name of the font
         rcParams["font.family"] = fontName
         # overrides the default matplotlib font with one (ideally) compatible with more than just the Latin alphabet
-        print(f"{timestamper()} | Using custom font family: {fontName}")
-        # user inform
     except Exception as fErr:
     # something goes wrong
-        print(f"{timestamper()} | Failed to use custom font due to: '{fErr}'!")
-        # user inform
+        pass
+        # does nothing
 
 
 
@@ -151,8 +145,10 @@ dsiExport = False
 """Whether to use the options pre-configured for DSI or not"""
 runCharter = False
 """Whether to run the charter after forming a summary CSV"""
-useFullPeriod = "50%"
-"""How to determine summary data periods (str, Current, Full, or a percentage)"""
+useFullPeriod = "Latest"
+"""How to determine summary data periods (str; Latest, Complete or Threshold)"""
+useCustomPeriod = 50
+"""Percentage to use to determine summary data period (if useFullPeriod is set to Threshold)"""
 
 cfgPlatform = True
 """The platform for each listening instance (string), boolean"""
@@ -216,6 +212,11 @@ yearsAvailable = []
 topYearOR = None
 """A year to override date selection with (None | int)"""
 
+dateStartOR = None
+"""The date to start data inclusion at (inclusive)"""
+dateEndOR = None
+"""The date to stop data inclusion at (inclusive)"""
+
 individualQuarters = False
 """Boolean for whether quarters are counted as individuals (eg. Q1 2025 vs Q1 2026) or as shared (Q1 vs Q2)"""
 topQuarterCount = 4
@@ -234,19 +235,20 @@ topMonthCount = 12
 
 ### Starter Window ###
 
-class starterWindow(QWidget):
-    """The startup window"""
+class StarterWindow(QMainWindow):
+    """The startup / configuration window"""
 
     labelSwap = pyqtSignal(str)
     """A pyQt signal to swap the label (str)"""
     chartSignal = pyqtSignal(dict, dict)
-    """A pyQt signal to start the charting window (dict, dict)"""
+    """A PyQt signal to start the charting window (dict, dict)"""
     saveConfigSignal = pyqtSignal()
-    """A pyQt signal to re-save the config (empty type)"""
+    """A PyQt signal to re-save the config (empty type)"""
 
     def __init__(self):
+    # init 1
         super().__init__()
-        # init
+        # init 2
 
     ### Init / Basic ###
 
@@ -257,7 +259,7 @@ class starterWindow(QWidget):
         self.programName = f"Spotify History Analyser"
         # stores the program name
 
-        self.windowSizeX = 900
+        self.windowSizeX = 850
         self.windowSizeY = 800
         # base window sizes
 
@@ -270,153 +272,384 @@ class starterWindow(QWidget):
         self.setFixedSize(QSize(self.windowSizeX, self.windowSizeY))
         # the window size
 
-    ### Layout ###
+    ### Colors ###
 
-        self.mainLayout = QGridLayout()
+        self.uiPalette = self.palette()
+        # grabs the palette reference
+
+        background = self.uiPalette.color(QPalette.ColorRole.Window)
+        # grabs the window background color
+        self.darkModeBool = (background.lightness() < 128)
+        # compares the background brightness to 128 (255 max), if less than 128, it's dark mode (True)
+
+        self.colorDict: dict[str, str] = {}
+        # stores a dictionary of UI element colors
+        self.customColorDict = {}
+        # dictionary to hold the user-configured colors prior to merging
+        
+        for colorRole in QPalette.ColorRole:
+        # goes through every QPalette element "role"
+            self.colorDict[colorRole.name] = self.uiPalette.color(colorRole).name()
+            # stores the color of each role
+
+        self.defaultColorDict = {
+            "Window": self.colorDict["Window"],
+            "WindowText": self.colorDict["WindowText"],
+            "Base": self.colorDict["Base"],
+            "Text": self.colorDict["Text"],
+            "Accent": self.colorDict["Accent"],
+            "Highlight": self.colorDict["Highlight"],
+            "ButtonText": self.colorDict["ButtonText"],
+            "ChartBar": "#1db954",
+            "ChartText": "#ffffff",
+            "ChartLines": "#ffffff",
+            "ChartGrids": "#555555",
+            "ChartFace": "#1e1e1e",
+            "ChartTrue": "#1db954",
+            "ChartFalse": "#e23e3e",
+            "BarSize": 0.35,
+            "ChartFont": 14
+        }
+        # forms a custom color dictionary with the default values
+
+    ### Main Layout ###
+        
+        self.mainWidget = QWidget()
+        # main widget
+
+        self.mainLayout = QGridLayout(self.mainWidget)
         # a layout to use
-        self.mainLayout.setContentsMargins(40, 40, 40, 20)
+        self.mainLayout.setContentsMargins(50, 25, 50, 25)
         # sets margins for each edge
-        self.mainLayout.setColumnMinimumWidth(0, 300)
-        self.mainLayout.setColumnMinimumWidth(1, 300)
-        self.mainLayout.setColumnMinimumWidth(2, 300)
-        # sets the column widths to ensure all of them have sufficient space
-        self.setLayout(self.mainLayout)
+        self.mainLayout.setSpacing(25)
+        # sets spacing between elements
+
+        self.setCentralWidget(self.mainWidget)
         # makes the window use that layout
+
+        self.mainPageStack = QStackedWidget()
+        # a stacked widget, allows for swapping between "pages"
+        self.mainPageStack.setFixedSize(675, 600)
+        # fixed size
+
+        self.currentMainPage = 1
+        # current page number (defaults to 1, main)
 
     ### Status ###
 
         self.statusLabel = QLabel("Loading SHA...")
         # a simple label to indicate current progress
+        self.statusLabel.setStyleSheet("""
+            QLabel {
+                font-size: 15px;
+                color: orange;
+            }
+        """)
+        self.statusLabel.setToolTip("Current program status")
+        # tooltip
         self.statusLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
         # centers text
+        self.statusLabel.setFixedSize(450, 45)
+        # fixed size to prevent movement
 
-    ### Buttons ###
+        self.mainLayout.addWidget(self.statusLabel, 0, 0, 1, 3, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds the status label to the very top
 
-        self.buttonLayout = QGridLayout()
-        # layout for the buttons to go into
-        self.buttonLayout.setHorizontalSpacing(25)
-        # ensures the items are 25 ? apart
+    ### Page Indicator ###
 
-        self.buttonSpacer = QSpacerItem(100, 25)
-        # a small spacer to create a gap between the checkboxes and the buttons
+        self.pageIndicatorLabel = QLabel("Page 1: Main Configuration")
+        # a simple label to indicate current widget page
+        self.pageIndicatorLabel.setStyleSheet("""
+            QLabel {
+                font-size: 18px;
+                font-weight: bold;
+                font-style: italic;
+            }
+        """)
+        # stylesheet (larger font)
+        self.pageIndicatorLabel.setToolTip("Current configuration page")
+        # tooltip
+        self.pageIndicatorLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # centers text
+        self.pageIndicatorLabel.setFixedSize(600, 30)
+        # fixed size to prevent movement
+
+        self.mainLayout.addWidget(self.pageIndicatorLabel, 1, 0, 1, 3, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds the page indicator just below the status label
+
+    ### Pages Setup ###
+
+        self.pageOneWidget = QWidget()
+        # widget to host page 1
+        self.pageOneLayout = QGridLayout(self.pageOneWidget)
+        # layout for page 1 elements
+        self.pageOneLayout.setColumnMinimumWidth(0, 225)
+        self.pageOneLayout.setColumnMinimumWidth(1, 225)
+        self.pageOneLayout.setColumnMinimumWidth(2, 225)
+        # sets practically fixed column widths
+
+        self.pageTwoWidget = QWidget()
+        # widget to host page 2
+        self.pageTwoLayout = QGridLayout(self.pageTwoWidget)
+        # layout for page 2 elements
+        self.pageTwoLayout.setColumnMinimumWidth(0, 225)
+        self.pageTwoLayout.setColumnMinimumWidth(1, 225)
+        self.pageTwoLayout.setColumnMinimumWidth(2, 225)
+        # sets practically fixed column widths
+
+        self.pageThreeWidget = QWidget()
+        # widget to host page 3
+        self.pageThreeLayout = QGridLayout(self.pageThreeWidget)
+        # layout for page 3 elements
+        self.pageThreeLayout.setColumnMinimumWidth(0, 225)
+        self.pageThreeLayout.setColumnMinimumWidth(1, 225)
+        self.pageThreeLayout.setColumnMinimumWidth(2, 225)
+        # sets practically fixed column widths (675 total / 3 = 225)
+
+        self.mainPageStack.addWidget(self.pageOneWidget)
+        self.mainPageStack.addWidget(self.pageTwoWidget)
+        self.mainPageStack.addWidget(self.pageThreeWidget)
+        # adds the pages to the stack
+
+        self.pageNumWidgetDict = {
+            1: self.pageOneWidget,
+            2: self.pageTwoWidget,
+            3: self.pageThreeWidget
+        }
+        # dict to reference a number to its corresponding widget (page)
+
+        self.pageNumLabelDict = {
+            1: "Page 1: Main Configuration",
+            2: "Page 2: Data Selection",
+            3: "Page 3: Visual Customisation"
+        }
+        # dict to reference a number to its corresponding page label text
+
+        self.mainPageStack.setCurrentWidget(self.pageOneWidget)
+        # sets the default page widget
+        self.mainLayout.addWidget(self.mainPageStack, 2, 1, 1, 1, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds the page stack to the main layout
+
+    ### Page Buttons ###
+
+        self.pageLeftButton = QPushButton("<")
+        # button to move left
+        self.pageLeftButton.setFixedSize(25, 100)
+        # fixed size
+        self.pageLeftButton.setToolTip("No more pages to travel to")
+        # tooltip
+
+        self.pageRightButton = QPushButton(">")
+        # button to move right
+        self.pageRightButton.setFixedSize(25, 100)
+        # fixed size
+        self.pageRightButton.setToolTip(self.pageNumLabelDict[2])
+        # tooltip (dynamic)
+
+        self.pageLeftButton.clicked.connect(lambda: self.mainPageMover("Left"))
+        self.pageRightButton.clicked.connect(lambda: self.mainPageMover("Right"))
+        # connects the buttons to the mover function
+
+        self.mainLayout.addWidget(self.pageLeftButton, 2, 0, 1, 1, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.mainLayout.addWidget(self.pageRightButton, 2, 2, 1, 1, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds the left and right buttons
+
+    ### Bottom Buttons ###
+
+        self.buttonLayout = QHBoxLayout()
+        # layout for the bottom 'action' buttons to go into
+        self.buttonLayout.setSpacing(25)
+        # sets the spacing
+
+        self.buttonSpacer = QSpacerItem(100, 100)
+        # a small spacer to create a gap between the page stack and the bottom buttons
 
         self.versionTag = QLabel()
+        # label for the version/update info to be displayed in
         self.versionTag.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        # aligns to the left side, vertically centered
         self.versionTag.setFixedSize(150, 80)
-        # empty label for the version to sit in
+        # fixed size
 
-        self.versionSpacer = QSpacerItem(75, 25)
-        # version tag side spacer item
-
-        self.chartButton = QPushButton("Chart Setup")
-        self.chartButton.setToolTip("Configure the summary charts' visuals\nNot implemented in this version!")
-        self.chartButton.setFixedSize(100, 50)
-        # button to configure charting
-        self.chartButton.setEnabled(False)
+        self.leftBottomButton = QPushButton("???")
+        # button to ???
+        self.leftBottomButton.setToolTip("Unknown button\nCurrently keeps the spacing consistent, otherwise unused")
+        # tooltip
+        self.leftBottomButton.setFixedSize(100, 50)
+        # fixed size
+        self.leftBottomButton.setEnabled(False)
         # disabled for now
 
         self.startButton = QPushButton("Start")
-        self.startButton.setToolTip("Save configuration and start processing")
+        # button to start processing
+        self.startButton.setToolTip("Save configuration and start processing\nSaves the configuration\nPressing Ctrl+S saves without processing")
+        # tooltip
         self.startButton.setFixedSize(150, 75)
-        # button to start the analyser
+        # fixed size
 
         self.folderButton = QPushButton("...")
+        # button to open the SHA directory
         self.folderButton.setToolTip("Open the SHA directory")
+        # tooltip
         self.folderButton.setFixedSize(100, 50)
-        # button to open the folder path
-
-        self.equaliserSpacer = QSpacerItem(75, 25)
-        # a small spacer to create a gap between the right side and the buttons
+        # fixed size
 
         self.equaliserTag = QLabel("")
-        self.equaliserTag.setAlignment(Qt.AlignmentFlag.AlignRight)
+        # label for the version tag's opposite (empty, but sits there to ensure consistent spacing)
+        self.equaliserTag.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        # tooltip
         self.equaliserTag.setFixedSize(150, 80)
-        # literally an empty label to ensure the buttons and tag sit nicely
+        # fixed size
 
-        self.buttonLayout.addItem(self.buttonSpacer, 0, 0, 1, 2)
-        self.buttonLayout.addWidget(self.versionTag, 1, 0, alignment=Qt.AlignmentFlag.AlignBottom)
-        self.buttonLayout.addWidget(self.chartButton, 1, 1)
-        self.buttonLayout.addWidget(self.startButton, 1, 2)
-        self.buttonLayout.addWidget(self.folderButton, 1, 3)
-        self.buttonLayout.addWidget(self.equaliserTag, 1, 4)
+        self.buttonLayout.addWidget(self.versionTag, alignment=Qt.AlignmentFlag.AlignBottom)
+        self.buttonLayout.addWidget(self.leftBottomButton)
+        self.buttonLayout.addWidget(self.startButton)
+        self.buttonLayout.addWidget(self.folderButton)
+        self.buttonLayout.addWidget(self.equaliserTag, alignment=Qt.AlignmentFlag.AlignBottom)
         # adds buttons + labels to their layout
 
-    ### Config Layout ###
+        self.mainLayout.addItem(self.buttonSpacer, 3, 0, 1, 3)
+        self.mainLayout.addLayout(self.buttonLayout, 4, 0, 1, 3, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds to the main layout
 
-        self.leftSideLabel = QLabel("Data Formatting Options")
-        self.leftSideLabel.setToolTip("Options that change which data is collected and stored\nApplies to Stages 1-3")
-        # label for the left side config
-        self.middleLabel = QLabel("Post-Processing Options")
-        self.middleLabel.setToolTip("Options that change how the summaries/charts are formed\nApplies to Stages 4-5")
-        # label for the middle config
-        self.rightSideLabel = QLabel("Date Options")
-        self.rightSideLabel.setToolTip("Options that change what time periods of data are used for summaries/charts\nApplies to stages 4-5")
-        # label for the right side config
+    ### Page One Layout ###
 
-        self.leftSideConfig = QVBoxLayout()
-        # layout for the left side of the config page (data formatting)
-        self.middleConfig = QVBoxLayout()
+        self.p1TopSpacer = QSpacerItem(100, 25)
+        # a spacer to create gap between the option labels and the options themselves
+        self.p1BotSpacer = QSpacerItem(100, 50)
+        # a spacer to create gap between the options and the buttons
+
+        self.p1LeftSideLabel = QLabel("Data Inclusion Options")
+        # label for the page 1 left config
+        self.p1LeftSideLabel.setToolTip("Options that change which data is collected from the history files\nApplies to every stage")
+        # tooltip
+        self.p1LeftSideLabel.setFixedSize(225, 30)
+        # fixed size
+        self.p1LeftSideLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # centers the text
+
+        self.p1MiddleLabel = QLabel("Post-Processing Options")
+        # label for the page 1 middle config
+        self.p1MiddleLabel.setToolTip("Options that change how the summaries/charts are formed\nApplies to Stages 4-5")
+        # tooltip
+        self.p1MiddleLabel.setFixedSize(225, 30)
+        # fixed size
+        self.p1MiddleLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # centers the text
+        
+        self.p1RightSideLabel = QLabel("Date Selection")
+        # label for the page 1 right side config
+        self.p1RightSideLabel.setToolTip("Options that change what time periods of data are used for summaries/charts\nApplies to stages 4-5")
+        # tooltip
+        self.p1RightSideLabel.setFixedSize(225, 30)
+        # fixed size
+        self.p1RightSideLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # centers the text
+
+        self.p1TopLabelLayout = QHBoxLayout()
+        # sublayout for the top labels
+
+        self.p1LeftSideConfig = QVBoxLayout()
+        # layout for the left side of the config page (data inclusion)
+        self.p1MiddleConfig = QVBoxLayout()
         # layout for the middle of the config page (post-processing/summary)
-        self.rightSideConfig = QVBoxLayout()
+        self.p1RightSideConfig = QVBoxLayout()
         # layout for the right side of the config page (date selection)
 
-        self.top50Validator = QIntValidator(0, 50)
-        # integer validator for line edits, keeps things between 0 and 50 (99)
         self.top100Validator = QIntValidator(0, 100)
         # integer validator for line edits, keeps things between 0 and 100 (999)
+        self.top250Validator = QIntValidator(0, 250)
+        # integer validator for line edits, keeps things between 0 and 250 (999)
 
-    ### Left Side Config ###
+    ### Page One Left Config ###
 
+        self.platformCheckLayout = QVBoxLayout()
+        # sublayout for the platform option
         self.platformLabel = QLabel("Platform")
+        # label for the platform option
         self.platformLabel.setToolTip("Whether to include a platform identifier for each stream")
+        # tooltip
         self.platformCheck = QCheckBox()
-        # platform option
+        # checkbox for the platform option
 
+        self.platformCheckLayout.addWidget(self.platformLabel, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.platformCheckLayout.addWidget(self.platformCheck, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds to sublayout
+
+        self.startCheckLayout = QVBoxLayout()
+        # sublayout for the start reason option
         self.startLabel = QLabel("Start Reason")
+        # label for the start reason option
         self.startLabel.setToolTip("Whether to include the start reason for each stream")
+        # tooltip
         self.startCheck = QCheckBox()
-        # start reason option
+        # checkbox for the start reason option
 
+        self.startCheckLayout.addWidget(self.startLabel, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.startCheckLayout.addWidget(self.startCheck, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds to sublayout
+
+        self.endCheckLayout = QVBoxLayout()
+        # sublayout for the end reason option
         self.endLabel = QLabel("End Reason")
+        # label for the end reason option
         self.endLabel.setToolTip("Whether to include the end reason for each stream")
+        # tooltip
         self.endCheck = QCheckBox()
-        # end reason option
+        # checkbox for the end reason option
+        
+        self.endCheckLayout.addWidget(self.endLabel, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.endCheckLayout.addWidget(self.endCheck, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds to sublayout
 
+        self.shuffleCheckLayout = QVBoxLayout()
+        # sublayout for the shuffle option
         self.shuffleLabel = QLabel("Shuffle")
+        # label for the shuffle option
         self.shuffleLabel.setToolTip("Whether to include shuffle state for each stream")
+        # tooltip
         self.shuffleCheck = QCheckBox()
-        # shuffle option
+        # checkbox for the shuffle option
+        
+        self.shuffleCheckLayout.addWidget(self.shuffleLabel, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.shuffleCheckLayout.addWidget(self.shuffleCheck, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds to sublayout
 
+        self.skippedCheckLayout = QVBoxLayout()
+        # sublayout for the skip option
         self.skippedLabel = QLabel("Skipped")
+        # label for the skip option
         self.skippedLabel.setToolTip("Whether to include the skip state for each stream")
+        # tooltip
         self.skippedCheck = QCheckBox()
-        # skipped option
+        # checkbox for the skip option
+        
+        self.skippedCheckLayout.addWidget(self.skippedLabel, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.skippedCheckLayout.addWidget(self.skippedCheck, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds to sublayout
 
+        self.offlineCheckLayout = QVBoxLayout()
+        # sublayout for the offline option
         self.offlineLabel = QLabel("Offline")
+        # label for the offline option
         self.offlineLabel.setToolTip("Whether to include the offline state for each stream")
+        # tooltip
         self.offlineCheck = QCheckBox()
-        # offline option
+        # checkbox for the offline option
+        
+        self.offlineCheckLayout.addWidget(self.offlineLabel, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.offlineCheckLayout.addWidget(self.offlineCheck, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds to sublayout
 
-        self.leftSideConfig.addWidget(self.platformLabel, alignment=Qt.AlignmentFlag.AlignBottom)
-        self.leftSideConfig.addWidget(self.platformCheck, alignment=Qt.AlignmentFlag.AlignTop)
-        # platform
-        self.leftSideConfig.addWidget(self.startLabel, alignment=Qt.AlignmentFlag.AlignBottom)
-        self.leftSideConfig.addWidget(self.startCheck, alignment=Qt.AlignmentFlag.AlignTop)
-        # start
-        self.leftSideConfig.addWidget(self.endLabel, alignment=Qt.AlignmentFlag.AlignBottom)
-        self.leftSideConfig.addWidget(self.endCheck, alignment=Qt.AlignmentFlag.AlignTop)
-        # end
-        self.leftSideConfig.addWidget(self.shuffleLabel, alignment=Qt.AlignmentFlag.AlignBottom)
-        self.leftSideConfig.addWidget(self.shuffleCheck, alignment=Qt.AlignmentFlag.AlignTop)
-        # shuffle
-        self.leftSideConfig.addWidget(self.skippedLabel, alignment=Qt.AlignmentFlag.AlignBottom)
-        self.leftSideConfig.addWidget(self.skippedCheck, alignment=Qt.AlignmentFlag.AlignTop)
-        # skipped
-        self.leftSideConfig.addWidget(self.offlineLabel, alignment=Qt.AlignmentFlag.AlignBottom)
-        self.leftSideConfig.addWidget(self.offlineCheck, alignment=Qt.AlignmentFlag.AlignTop)
-        # offline
+        self.p1LeftSideConfig.addLayout(self.platformCheckLayout)
+        self.p1LeftSideConfig.addLayout(self.startCheckLayout)
+        self.p1LeftSideConfig.addLayout(self.endCheckLayout)
+        self.p1LeftSideConfig.addLayout(self.shuffleCheckLayout)
+        self.p1LeftSideConfig.addLayout(self.skippedCheckLayout)
+        self.p1LeftSideConfig.addLayout(self.offlineCheckLayout)
+        # adds the sublayouts
 
-    ### Middle Config ###
+    ### Page One Middle Config ###
 
         self.topSelectionLabel = QLabel("Top Calculation Type")
         self.topSelectionLabel.setToolTip("How to calculate the top items\n"
@@ -424,242 +657,1083 @@ class starterWindow(QWidget):
                                         "Plays takes the number of times the item appeared to rank")
         self.topSelectionDrop = QComboBox()
         self.topSelectionOptions = ["Time", "Plays"]
-        self.topSelectionDrop.setMaximumWidth(150)
+        self.topSelectionDrop.setFixedSize(200, 35)
         # ranking calculation (time vs count)
 
         self.topTimeFormatLabel = QLabel("Time Format")
-        self.topTimeFormatLabel.setToolTip("What time format to display in the summary\nRankings are performed at a millisecond accuracy level, this is just for visuals")
+        self.topTimeFormatLabel.setToolTip("What time format to display in the summary\nRankings are performed at a millisecond level, this is just for visual representation")
         self.topTimeFormatDrop = QComboBox()
         self.topTimeFormatOptions = ["Seconds", "Minutes", "Hours", "Days"]
-        self.topTimeFormatDrop.setMaximumWidth(150)
+        self.topTimeFormatDrop.setFixedSize(200, 35)
         # time division
 
         self.topTrackLabel = QLabel("Top Tracks")
         self.topTrackLabel.setToolTip("How many tracks to display in the summary\n0-100, 0 disables top tracks")
         self.topTrackLine = QLineEdit()
-        self.topTrackLine.setValidator(self.top100Validator)
-        self.topTrackLine.setMaximumWidth(150)
+        self.topTrackLine.setValidator(self.top250Validator)
+        self.topTrackLine.setFixedSize(200, 35)
         # track count
 
         self.topArtistLabel = QLabel("Top Artists")
         self.topArtistLabel.setToolTip("How many artists to display in the summary\n0-100, 0 disables top artists")
         self.topArtistLine = QLineEdit()
-        self.topArtistLine.setValidator(self.top100Validator)
-        self.topArtistLine.setMaximumWidth(150)
+        self.topArtistLine.setValidator(self.top250Validator)
+        self.topArtistLine.setFixedSize(200, 35)
         # artist count
 
         self.topAlbumLabel = QLabel("Top Albums")
         self.topAlbumLabel.setToolTip("How many albums to display in the summary\n0-100, 0 disables top albums")
         self.topAlbumLine = QLineEdit()
-        self.topAlbumLine.setValidator(self.top100Validator)
-        self.topAlbumLine.setMaximumWidth(150)
+        self.topAlbumLine.setValidator(self.top250Validator)
+        self.topAlbumLine.setFixedSize(200, 35)
         # album count
 
         self.summaryCountLabel = QLabel("Historical Tops")
-        self.summaryCountLabel.setToolTip("How many tracks, artists and albums to select from the last month and year of data\n0-50, 0 disables historical tops")
+        # label for historical top counts
+        self.summaryCountLabel.setToolTip("How many tracks, artists and albums to select from the last month, quarter and year of data\n0-50, 0 disables historical tops")
+        # tooltip
         self.summaryCountLine = QLineEdit()
-        self.summaryCountLine.setValidator(self.top50Validator)
-        self.summaryCountLine.setMaximumWidth(150)
-        # year/month top count
+        # line for historical top counts
+        self.summaryCountLine.setValidator(self.top100Validator)
+        # validator to cap at
+        self.summaryCountLine.setFixedSize(200, 35)
+        # fixed size
 
-        self.middleConfig.addWidget(self.topSelectionLabel, alignment=Qt.AlignmentFlag.AlignBottom)
-        self.middleConfig.addWidget(self.topSelectionDrop, alignment=Qt.AlignmentFlag.AlignTop)
+        self.p1MiddleConfig.addWidget(self.topSelectionLabel, alignment=Qt.AlignmentFlag.AlignBottom)
+        self.p1MiddleConfig.addWidget(self.topSelectionDrop, alignment=Qt.AlignmentFlag.AlignTop)
         # top calculation type
-        self.middleConfig.addWidget(self.topTimeFormatLabel, alignment=Qt.AlignmentFlag.AlignBottom)
-        self.middleConfig.addWidget(self.topTimeFormatDrop, alignment=Qt.AlignmentFlag.AlignTop)
+        self.p1MiddleConfig.addWidget(self.topTimeFormatLabel, alignment=Qt.AlignmentFlag.AlignBottom)
+        self.p1MiddleConfig.addWidget(self.topTimeFormatDrop, alignment=Qt.AlignmentFlag.AlignTop)
         # time format
-        self.middleConfig.addWidget(self.topTrackLabel, alignment=Qt.AlignmentFlag.AlignBottom)
-        self.middleConfig.addWidget(self.topTrackLine, alignment=Qt.AlignmentFlag.AlignTop)
+        self.p1MiddleConfig.addWidget(self.topTrackLabel, alignment=Qt.AlignmentFlag.AlignBottom)
+        self.p1MiddleConfig.addWidget(self.topTrackLine, alignment=Qt.AlignmentFlag.AlignTop)
         # top tracks
-        self.middleConfig.addWidget(self.topArtistLabel, alignment=Qt.AlignmentFlag.AlignBottom)
-        self.middleConfig.addWidget(self.topArtistLine, alignment=Qt.AlignmentFlag.AlignTop)
+        self.p1MiddleConfig.addWidget(self.topArtistLabel, alignment=Qt.AlignmentFlag.AlignBottom)
+        self.p1MiddleConfig.addWidget(self.topArtistLine, alignment=Qt.AlignmentFlag.AlignTop)
         # top artists
-        self.middleConfig.addWidget(self.topAlbumLabel, alignment=Qt.AlignmentFlag.AlignBottom)
-        self.middleConfig.addWidget(self.topAlbumLine, alignment=Qt.AlignmentFlag.AlignTop)
+        self.p1MiddleConfig.addWidget(self.topAlbumLabel, alignment=Qt.AlignmentFlag.AlignBottom)
+        self.p1MiddleConfig.addWidget(self.topAlbumLine, alignment=Qt.AlignmentFlag.AlignTop)
         # top albums
-        self.middleConfig.addWidget(self.summaryCountLabel, alignment=Qt.AlignmentFlag.AlignBottom)
-        self.middleConfig.addWidget(self.summaryCountLine, alignment=Qt.AlignmentFlag.AlignTop)
+        self.p1MiddleConfig.addWidget(self.summaryCountLabel, alignment=Qt.AlignmentFlag.AlignBottom)
+        self.p1MiddleConfig.addWidget(self.summaryCountLine, alignment=Qt.AlignmentFlag.AlignTop)
         # top summary numbers
 
-    ### Right Side Config ###
+    ### Page One Right Config ###
 
-        self.topMonthTypeLabel = QLabel("Month Calculation Type")
-        self.topMonthTypeLabel.setToolTip("How to calculate top months\nIndividual counts each month of each year as its own item\nShared counts all instances of a month across years")
-        self.topMonthTypeDrop = QComboBox()
-        self.topMonthTypeDrop.setMaximumWidth(150)
-        # month type
+        self.todayDT = datetime.datetime.now()
+        # stores a reference to today in datetime format, to grab dynamic endpoints
 
-        self.topMonthCountLabel = QLabel("Top Months")
-        self.topMonthCountLabel.setToolTip("How many months to display in the summary\n0-50, 0 disables top months\nIf using shared months, caps at 12 (each month can then display)")
-        self.topMonthCountLine = QLineEdit()
-        self.topMonthCountLine.setValidator(self.top50Validator)
-        self.topMonthCountLine.setMaximumWidth(150)
-        # month count
+        self.fileSelectLabel = QLabel("File Selection")
+        # label for file selection
+        self.fileSelectLabel.setToolTip("Select your Spotify streaming history file\n"
+                                        "These options are all the matching files found in the folder\n"
+                                        "If your file is missing, press the '...' button at the bottom to open the directory, then place the .zip file there")
+        # tooltip
+        self.fileSelectOptions = []
+        # list of file options (streaming history .zips found in folder)
+        self.fileSelectDrop = QComboBox()
+        # dropdown menu for the file selection .zips
+        self.fileSelectDrop.setFixedSize(200, 35)
+        # fixed size
 
-        self.topQuarterTypeLabel = QLabel("Quarter Calculation Type")
-        self.topQuarterTypeLabel.setToolTip("How to calculate top quarters\nIndividual counts each quarter of each year as its own item\nShared counts all instances of a quarter across years")
-        self.topQuarterTypeDrop = QComboBox()
-        self.topQuarterTypeDrop.setMaximumWidth(150)
-        # quarter type
+        self.dateStartLabel = QLabel("Manual Start Date")
+        # label for manual date start stamp
+        self.dateStartLabel.setToolTip("Select a date to start data inclusion at\n"
+                                        "Default includes data starting from the very first stream\n"
+                                        "Date is inclusive (starts at 00:00 / 12:00 AM of selection)\n"
+                                        "Right-click to reset")
+        # tooltip
 
-        self.topQuarterCountLabel = QLabel("Top Quarters")
-        self.topQuarterCountLabel.setToolTip("How many quarters to display in the summary\n0-50, 0 disables top quarters\nIf using shared quarters, caps at 4 (each quarter can then display)")
-        self.topQuarterCountLine = QLineEdit()
-        self.topQuarterCountLine.setValidator(self.top50Validator)
-        self.topQuarterCountLine.setMaximumWidth(150)
-        # quarter count
+        self.dateStartCalendarButton = RichPushButton("", self.openCalendarView, self)
+        # custom button to open the start point selection calendar
+        self.dateStartCalendarButton.setFixedSize(200, 35)
+        # fixed size
 
-        self.topYearLabel = QLabel("Top Years")
-        self.topYearLabel.setToolTip("How many years to display in the summary\n0-50, 0 disables top years\nThe real cap is determined by your account data history, setting this over that will show all available years")
-        self.topYearLine = QLineEdit()
-        self.topYearLine.setValidator(self.top50Validator)
-        self.topYearLine.setMaximumWidth(150)
-        # year count
+        self.dateStartCalendarWidget = QCalendarWidget() 
+        # custom calendar to select the start date with
+        self.dateStartCalendarWidget.setMinimumDate(QDate(2008, 10, 1))
+        # sets the minimum date to Spotify's release date (October, 2008)
+        self.dateStartCalendarWidget.setMaximumDate(QDate(self.todayDT.year, self.todayDT.month, self.todayDT.day - 1))
+        # sets the maximum date to match current date - 1 day
+        self.dateStartCalendarWidget.selectionChanged.connect(lambda: self.dateStartCalendarButton.setText(StageFourStrftimeHelper(self.dateStartCalendarWidget.selectedDate().toString("yyyy-MM-dd"))))
+        # connects the calendar changing to the button display change
 
-        self.useFullPeriodLabel = QLabel("Full Dates")
-        self.useFullPeriodLabel.setToolTip("How to determine the summary data points\n"
-                                           "Full uses the last full month and year of data (eg. if the data stops on the 15th of September, falls back to August)\n"
-                                           "Current uses the current month and year of data (will result in less data, especially if running early in the year or month)\n"
-                                           f"The percentage options use the current month and year, if the period is at least x% complete, otherwise falls back to previous period")
+        self.dateStartCalendarWindow = QDialog(self)
+        # calendar view window
+        self.dateStartCalendarWindow.setWindowTitle("Select data start date")
+        # title
+        self.dateStartCalendarLayout = QVBoxLayout(self.dateStartCalendarWindow)
+        # layout for the window
+        self.dateStartCalendarLayout.addWidget(self.dateStartCalendarWidget)
+        # adds the widget to the layout
+
+        self.dateEndLabel = QLabel("Manual End Date")
+        # label for manual date end stamp
+        self.dateEndLabel.setToolTip("Select a date to stop data inclusion at\n"
+                                    "Default includes data until the very last stream\n"
+                                    "Date is inclusive (stops at 23:59 / 11:59 PM of selection)\n"
+                                    "Right-click to reset")
+        # tooltip
+
+        self.dateEndCalendarButton = RichPushButton("", self.openCalendarView, self)
+        # button to open the end point selection calendar
+        self.dateEndCalendarButton.setFixedSize(200, 35)
+        # fixed size
+
+        self.dateEndCalendarWidget = QCalendarWidget()
+        # calendar to select the end date with
+        self.dateEndCalendarWidget.setMinimumDate(QDate(2008, 10, 2))
+        # sets the minimum date to the start date + 1 day
+        self.dateEndCalendarWidget.setMaximumDate(QDate(self.todayDT.year, self.todayDT.month, self.todayDT.day))
+        # sets the maximum date to match current date
+        self.dateEndCalendarWidget.selectionChanged.connect(lambda: self.dateEndCalendarButton.setText(StageFourStrftimeHelper(self.dateEndCalendarWidget.selectedDate().toString("yyyy-MM-dd"))))
+        # connects the calendar changing to the button display change
+
+        self.dateEndCalendarWindow = QDialog(self)
+        # calendar view window
+        self.dateEndCalendarWindow.setWindowTitle("Select data end date")
+        # title
+        self.dateEndCalendarLayout = QVBoxLayout(self.dateEndCalendarWindow)
+        # layout for the window
+        self.dateEndCalendarLayout.addWidget(self.dateEndCalendarWidget)
+        # adds the widget to the layout
+        
+        self.useFullPeriodLabel = QLabel("Period Completion")
+        # label for date period matching selection
+        self.useFullPeriodLabel.setToolTip("How to determine the summary data selection dates\n"
+                                           "Complete uses the last full year, quarter and month of data (eg. if the data stops on the 15th of September, falls back to August)\n"
+                                           "Latest uses the current year, quarter and month of data (will result in less data, especially if running early in the period)\n"
+                                           "Threshold enables the field below, where a percentage (0-100) can be set to determine the required progression")
+        # tooltip
+        self.useFullPeriodOptions = ["Complete", "Latest", "Threshold"]
+        # list of available date period percentages
         self.useFullPeriodDrop = QComboBox()
-        self.useFullPeriodOptions = ["Full", "Current", "33%", "50%", "66%", "75%", "90%"]
-        self.useFullPeriodDrop.setMaximumWidth(150)
-        # date selection
+        # dropdown menu for date period matching selection
+        self.useFullPeriodDrop.setFixedSize(200, 35)
+        # fixed size
+        self.useFullPeriodDrop.currentTextChanged.connect(self.toggleCustomPeriod)
+        # swapping the selection calls the custom period line toggling function
+
+        self.useCustomPeriodLabel = QLabel("Completion Threshold")
+        # label for date period custom selection
+        self.useCustomPeriodLabel.setToolTip("How to determine the summary data selection dates\n"
+                                            "Enter a custom percentage to limit data selection above that threshold\n"
+                                            "Eg. if 70 (%) is entered, requires the year/quarter/month to be at least 70% complete to be selected, otherwise selects the previous year/quarter/month")
+        # tooltip
+        self.useCustomPeriodLine = QLineEdit()
+        # line to enter the custom period percentage
+        self.useCustomPeriodLine.setFixedSize(200, 35)
+        # fixed size
+        self.useCustomPeriodLine.setValidator(self.top100Validator)
+        # caps the custom size to 100 (percentage)
+        if self.useFullPeriodDrop.currentText() != "Threshold":
+        # if the full period dropdown isn't set to Threshold at start
+            self.useCustomPeriodLine.setEnabled(False)
+            # disables the edit line
 
         self.yearOverrideLabel = QLabel("Year Override")
+        # label for year selection
         self.yearOverrideLabel.setToolTip("Select a year from the data to use as the summary/chart data\nThis option overrides the full dates selection for the year")
+        # tooltip
         self.yearOverrideDrop = QComboBox()
-        self.yearOverrideDrop.setMaximumWidth(150)
-        # year selection/override
+        # dropdown menu for the year selection
+        self.yearOverrideDrop.setFixedSize(200, 35)
+        # fixed size
 
-        self.naTimeFormatLabel = QLabel("Chart Date Format")
-        self.naTimeFormatLabel.setToolTip("How to display dates in charts\nJust a small QoL thing, only impacts charts")
-        self.naTimeFormatDrop = QComboBox()
-        self.naTimeFormatOptions = ["Month.Day.Year", "Day.Month.Year", "Year.Month.Day"]
-        self.naTimeFormatOptDict = {"Year": "Year.Month.Day", "Month": "Month.Day.Year", "Day": "Day.Month.Year"}
-        self.naTimeFormatDrop.setMaximumWidth(150)
-        # time format
-
-        self.rightSideConfig.addWidget(self.topMonthTypeLabel, alignment=Qt.AlignmentFlag.AlignBottom)
-        self.rightSideConfig.addWidget(self.topMonthTypeDrop, alignment=Qt.AlignmentFlag.AlignTop)
-        # month calculation type
-        self.rightSideConfig.addWidget(self.topMonthCountLabel, alignment=Qt.AlignmentFlag.AlignBottom)
-        self.rightSideConfig.addWidget(self.topMonthCountLine, alignment=Qt.AlignmentFlag.AlignTop)
-        # top months
-        self.rightSideConfig.addWidget(self.topQuarterTypeLabel, alignment=Qt.AlignmentFlag.AlignBottom)
-        self.rightSideConfig.addWidget(self.topQuarterTypeDrop, alignment=Qt.AlignmentFlag.AlignTop)
-        # quarter calculation type
-        self.rightSideConfig.addWidget(self.topQuarterCountLabel, alignment=Qt.AlignmentFlag.AlignBottom)
-        self.rightSideConfig.addWidget(self.topQuarterCountLine, alignment=Qt.AlignmentFlag.AlignTop)
-        # top quarters
-        self.rightSideConfig.addWidget(self.topYearLabel, alignment=Qt.AlignmentFlag.AlignBottom)
-        self.rightSideConfig.addWidget(self.topYearLine, alignment=Qt.AlignmentFlag.AlignTop)
-        # top years
-        self.rightSideConfig.addWidget(self.useFullPeriodLabel, alignment=Qt.AlignmentFlag.AlignBottom)
-        self.rightSideConfig.addWidget(self.useFullPeriodDrop, alignment=Qt.AlignmentFlag.AlignTop)
+        self.p1RightSideConfig.addWidget(self.fileSelectLabel, alignment=Qt.AlignmentFlag.AlignBottom)
+        self.p1RightSideConfig.addWidget(self.fileSelectDrop, alignment=Qt.AlignmentFlag.AlignTop)
+        # file selection
+        self.p1RightSideConfig.addWidget(self.dateStartLabel, alignment=Qt.AlignmentFlag.AlignBottom)
+        self.p1RightSideConfig.addWidget(self.dateStartCalendarButton, alignment=Qt.AlignmentFlag.AlignTop)
+        # start date calendar
+        self.p1RightSideConfig.addWidget(self.dateEndLabel, alignment=Qt.AlignmentFlag.AlignBottom)
+        self.p1RightSideConfig.addWidget(self.dateEndCalendarButton, alignment=Qt.AlignmentFlag.AlignTop)
+        # end date calendar
+        self.p1RightSideConfig.addWidget(self.useFullPeriodLabel, alignment=Qt.AlignmentFlag.AlignBottom)
+        self.p1RightSideConfig.addWidget(self.useFullPeriodDrop, alignment=Qt.AlignmentFlag.AlignTop)
         # full date period
-        self.rightSideConfig.addWidget(self.yearOverrideLabel, alignment=Qt.AlignmentFlag.AlignBottom)
-        self.rightSideConfig.addWidget(self.yearOverrideDrop, alignment=Qt.AlignmentFlag.AlignTop)
+        self.p1RightSideConfig.addWidget(self.useCustomPeriodLabel, alignment=Qt.AlignmentFlag.AlignBottom)
+        self.p1RightSideConfig.addWidget(self.useCustomPeriodLine, alignment=Qt.AlignmentFlag.AlignTop)
+        # custom date period
+        self.p1RightSideConfig.addWidget(self.yearOverrideLabel, alignment=Qt.AlignmentFlag.AlignBottom)
+        self.p1RightSideConfig.addWidget(self.yearOverrideDrop, alignment=Qt.AlignmentFlag.AlignTop)
         # year override
-        self.rightSideConfig.addWidget(self.naTimeFormatLabel, alignment=Qt.AlignmentFlag.AlignBottom)
-        self.rightSideConfig.addWidget(self.naTimeFormatDrop, alignment=Qt.AlignmentFlag.AlignTop)
-        # time format (NA)
 
-    ### Bottom Config ###
+    ### Page One Bottom Config ###
 
-        self.bottomConfig = QGridLayout()
+        self.bottomConfig = QHBoxLayout()
         # bottom of the config area
-        self.bottomConfig.setHorizontalSpacing(40)
-        # ensures all items are 40 ? apart
+        self.bottomConfig.setSpacing(10)
+        # ensures all elements are 10px apart
 
+        self.dsiExportLayout = QVBoxLayout()
+        # layout for the DSI export option
         self.dsiExportLabel = QLabel("DSI Export")
-        self.dsiExportLabel.setToolTip("Ignore other options and run the analyser with DSI requirements\nStops after Stage 3 (can't run summary/charts after)\nProduces a completely valid snapshot with generally useful options, even if not using with DSI")
+        # label for the DSI export option
+        self.dsiExportLabel.setToolTip("Ignore other options and run the analyser with DSI requirements\nStops after Stage 3 (can't run summary/charts after)\n"
+                                        "Produces a completely valid snapshot with generally useful options, even if not using with DSI")
+        # tooltip
         self.dsiExportCheck = QCheckBox()
         # DSI export (preset options)
+        self.dsiExportDateLabel = QLabel("No export found")
+        # default label for the date of last export
+        self.dsiExportDateLabel.setToolTip("The last time a DSI export was performed (according to existing files)")
+        # tooltip
+        
+        self.dsiExportLayout.addWidget(self.dsiExportLabel, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.dsiExportLayout.addWidget(self.dsiExportCheck, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.dsiExportLayout.addWidget(self.dsiExportDateLabel, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds to sublayout
 
+        self.summaryCheckLayout = QVBoxLayout()
+        # layout for the summary-only option
         self.summaryLabel = QLabel("Summary Only")
+        # label for the summary-only option
         self.summaryLabel.setToolTip("Skip processing stages and form a summary based on data\nRequires at least 1 full run of SHA (without DSI Export) prior")
+        # tooltip
         self.summaryCheck = QCheckBox()
-        # summary options (skip processing steps)
+        # summary-only checkbox
+        self.summaryLabelF = QLabel("")
+        # fake label for the summary-only label
         self.summaryValid = False
+        # boolean to determine whether a summary-only run can be performed (prerequisite files exist)
         self.summaryCheck.setEnabled(False)
-        # safeguards to ensure it can be ran, before the program runs something it can't
+        # disables the button, since it needs to check first if it can be ran
 
+        self.summaryCheckLayout.addWidget(self.summaryLabel, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.summaryCheckLayout.addWidget(self.summaryCheck, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.summaryCheckLayout.addWidget(self.summaryLabelF, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds to sublayout
+
+        self.chartOnlyLayout = QVBoxLayout()
+        # layout for the chart-only option
         self.chartOnlyLabel = QLabel("Chart Only")
+        # label for the chart-only option
         self.chartOnlyLabel.setToolTip("Skip processing stages and summary, presents summary data in chart form\nRequires at least 1 full run of SHA (without DSI Export) prior")
+        # tooltip
         self.chartOnlyCheck = QCheckBox()
-        # chart options
+        # chart-only checkbox
+        self.chartOnlyLabelF = QLabel("")
+        # fake label for the chart-only option
         self.chartOnlyCheck.setEnabled(False)
-        # safeguard
+        # disables the button, since it needs to check first if it can be ran
 
+        self.chartOnlyLayout.addWidget(self.chartOnlyLabel, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.chartOnlyLayout.addWidget(self.chartOnlyCheck, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.chartOnlyLayout.addWidget(self.chartOnlyLabelF, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds to sublayout
+
+        self.charterLayout = QVBoxLayout()
+        # layout for the charter option
         self.charterLabel = QLabel("Enable Charter")
+        # label for the charter option
         self.charterLabel.setToolTip("Whether to enable the chart-drawing after the summary (Stage 5)\nRuns automatically after summary, if enabled")
+        # tooltip
         self.charterCheck = QCheckBox()
-        # charter options
+        # charter enable checkbox
+        self.charterLabelF = QLabel("")
+        # fake label for the charter option
+
+        self.charterLayout.addWidget(self.charterLabel, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.charterLayout.addWidget(self.charterCheck, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.charterLayout.addWidget(self.charterLabelF, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds to sublayout
 
         self.dsiExportCheck.checkStateChanged.connect(lambda: self.disableOptions("DSI"))
         self.summaryCheck.checkStateChanged.connect(lambda: self.disableOptions("Summary"))
         self.chartOnlyCheck.checkStateChanged.connect(lambda: self.disableOptions("Chart"))
         # connects the checkboxes to the visual checker function
 
-        self.bottomConfig.addWidget(self.dsiExportLabel, 0, 0, alignment=Qt.AlignmentFlag.AlignCenter)
-        self.bottomConfig.addWidget(self.dsiExportCheck, 1, 0, alignment=Qt.AlignmentFlag.AlignCenter)
-        self.bottomConfig.addWidget(self.summaryLabel, 0, 1, alignment=Qt.AlignmentFlag.AlignCenter)
-        self.bottomConfig.addWidget(self.summaryCheck, 1, 1, alignment=Qt.AlignmentFlag.AlignCenter)
-        self.bottomConfig.addWidget(self.chartOnlyLabel, 0, 2, alignment=Qt.AlignmentFlag.AlignCenter)
-        self.bottomConfig.addWidget(self.chartOnlyCheck, 1, 2, alignment=Qt.AlignmentFlag.AlignCenter)
-        self.bottomConfig.addWidget(self.charterLabel, 0, 3, alignment=Qt.AlignmentFlag.AlignCenter)
-        self.bottomConfig.addWidget(self.charterCheck, 1, 3, alignment=Qt.AlignmentFlag.AlignCenter)
-        # adds all the final config options to bottom config
+        self.bottomConfig.addStretch(1)
+        self.bottomConfig.addLayout(self.dsiExportLayout)
+        self.bottomConfig.addStretch(1)
+        self.bottomConfig.addLayout(self.summaryCheckLayout)
+        self.bottomConfig.addStretch(1)
+        self.bottomConfig.addLayout(self.chartOnlyLayout)
+        self.bottomConfig.addStretch(1)
+        self.bottomConfig.addLayout(self.charterLayout)
+        self.bottomConfig.addStretch(2)
+        # adds each of the sublayouts to the bottom config layout
 
-    ### Layout Placement ###
+    ### Page One Layout Placement ###
 
-        self.mainLayout.addWidget(self.statusLabel, 0, 0, 1, 3, alignment=Qt.AlignmentFlag.AlignCenter)
-        # adds the status label to the very top
-
-        self.mainLayout.addWidget(self.leftSideLabel, 1, 0, alignment=Qt.AlignmentFlag.AlignCenter)
-        self.mainLayout.addWidget(self.middleLabel, 1, 1, alignment=Qt.AlignmentFlag.AlignCenter)
-        self.mainLayout.addWidget(self.rightSideLabel, 1, 2, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.p1TopLabelLayout.addStretch(1)
+        self.p1TopLabelLayout.addWidget(self.p1LeftSideLabel, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.p1TopLabelLayout.addStretch(1)
+        self.p1TopLabelLayout.addWidget(self.p1MiddleLabel, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.p1TopLabelLayout.addStretch(1)
+        self.p1TopLabelLayout.addWidget(self.p1RightSideLabel, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.p1TopLabelLayout.addStretch(1)
         # adds the left middle and right side config labels
 
-        self.mainLayout.addLayout(self.leftSideConfig, 2, 0, alignment=Qt.AlignmentFlag.AlignCenter)
-        self.mainLayout.addLayout(self.middleConfig, 2, 1, alignment=Qt.AlignmentFlag.AlignCenter)
-        self.mainLayout.addLayout(self.rightSideConfig, 2, 2, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.pageOneLayout.addLayout(self.p1TopLabelLayout, 0, 0, 1, 3, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds the top label layout
+        self.pageOneLayout.addItem(self.p1TopSpacer, 1, 0, 1, 3, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds the spacer to the top to gap the option labels
+
+        self.pageOneLayout.addLayout(self.p1LeftSideConfig, 2, 0, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.pageOneLayout.addLayout(self.p1MiddleConfig, 2, 1, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.pageOneLayout.addLayout(self.p1RightSideConfig, 2, 2, alignment=Qt.AlignmentFlag.AlignCenter)
         # adds the left, middle and right side config sections
 
-        self.mainLayout.addLayout(self.bottomConfig, 3, 0, 1, 3, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.pageOneLayout.addLayout(self.bottomConfig, 3, 0, 1, 3, alignment=Qt.AlignmentFlag.AlignCenter)
         # adds the bottom config
-        self.mainLayout.addLayout(self.buttonLayout, 4, 0, 1, 3, alignment=Qt.AlignmentFlag.AlignCenter)
-        # adds to the main layout
+        self.pageOneLayout.addItem(self.p1BotSpacer, 4, 0, 1, 3, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds the spacer to the bottom to gap the bottom options from the buttons
 
-    ### Run ###
+    ### Page Two Left Config ###
+
+        self.p2TopSpacer = QSpacerItem(100, 25)
+        # a spacer to create gap between the option labels and the options themselves
+        self.p2BotSpacer = QSpacerItem(100, 125)
+        # a spacer to create gap between the options and the bottom buttons
+
+        self.p2LeftSideLabel = QLabel("")
+        # label for the left side config
+        self.p2LeftSideLabel.setToolTip("")
+        # tooltip
+        self.p2LeftSideLabel.setFixedSize(225, 30)
+        # fixed size
+        self.p2LeftSideLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # centers the text
+
+        self.p2MiddleLabel = QLabel("")
+        # label for the middle config
+        self.p2MiddleLabel.setToolTip("")
+        # tooltip
+        self.p2MiddleLabel.setFixedSize(225, 30)
+        # fixed size
+        self.p2MiddleLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # centers the text
+
+        self.p2RightSideLabel = QLabel("Date Options")
+        # label for the right side config
+        self.p2RightSideLabel.setToolTip("Options that change how the summary/chart dates are calculated")
+        # tooltip
+        self.p2RightSideLabel.setFixedSize(225, 30)
+        # fixed size
+        self.p2RightSideLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # centers the text
+
+        self.p2TopLabelLayout = QHBoxLayout()
+        # sublayout for the top labels
+
+        self.p2LeftSideConfig = QVBoxLayout()
+        # layout for the left side of the config page (data inclusion)
+        self.p2MiddleConfig = QVBoxLayout()
+        # layout for the middle of the config page (post-processing/summary)
+        self.p2RightSideConfig = QVBoxLayout()
+        # layout for the right side of the config page (date selection)
+
+    ### Page Two Right Config ###
+
+        self.topMonthTypeLabel = QLabel("Month Calculation Type")
+        # label for the month calculation type option
+        self.topMonthTypeLabel.setToolTip("How to calculate top months\nIndividual counts each month of each year as its own item\nShared counts all instances of a month across years")
+        self.topMonthTypeDrop = QComboBox()
+        self.topMonthTypeDrop.setFixedSize(150, 35)
+        # month type
+
+        self.topMonthCountLabel = QLabel("Top Months")
+        # label for the top month count option
+        self.topMonthCountLabel.setToolTip("How many months to display in the summary\n0-50, 0 disables top months\nIf using shared months, caps at 12 (each month can then display)")
+        self.topMonthCountLine = QLineEdit()
+        self.topMonthCountLine.setValidator(self.top100Validator)
+        self.topMonthCountLine.setFixedSize(150, 35)
+        # month count
+
+        self.topQuarterTypeLabel = QLabel("Quarter Calculation Type")
+        # label for the quarter calculation type option
+        self.topQuarterTypeLabel.setToolTip("How to calculate top quarters\nIndividual counts each quarter of each year as its own item\nShared counts all instances of a quarter across years")
+        self.topQuarterTypeDrop = QComboBox()
+        self.topQuarterTypeDrop.setFixedSize(150, 35)
+        # quarter type
+
+        self.topQuarterCountLabel = QLabel("Top Quarters")
+        # label for the top quarter count option
+        self.topQuarterCountLabel.setToolTip("How many quarters to display in the summary\n0-50, 0 disables top quarters\nIf using shared quarters, caps at 4 (each quarter can then display)")
+        self.topQuarterCountLine = QLineEdit()
+        self.topQuarterCountLine.setValidator(self.top100Validator)
+        self.topQuarterCountLine.setFixedSize(150, 35)
+        # quarter count
+
+        self.topYearLabel = QLabel("Top Years")
+        # label for the top year count option
+        self.topYearLabel.setToolTip("How many years to display in the summary\n0-50, 0 disables top years\nThe real cap is determined by your account data history, setting this over that will show all available years")
+        self.topYearLine = QLineEdit()
+        self.topYearLine.setValidator(self.top100Validator)
+        self.topYearLine.setFixedSize(150, 35)
+        # year count
+
+        self.naTimeFormatLabel = QLabel("Chart Date Format")
+        # label for the date formatting option
+        self.naTimeFormatLabel.setToolTip("How to display dates in charts\nJust a small QoL thing, only impacts charts visually")
+        self.naTimeFormatDrop = QComboBox()
+        self.naTimeFormatOptions = ["Month.Day.Year", "Day.Month.Year", "Year.Month.Day"]
+        self.naTimeFormatOptDict = {"Year": "Year.Month.Day", "Month": "Month.Day.Year", "Day": "Day.Month.Year"}
+        self.naTimeFormatDrop.setFixedSize(150, 35)
+        # time format
+
+        self.p2RightSideConfig.addWidget(self.topMonthTypeLabel, alignment=Qt.AlignmentFlag.AlignBottom)
+        self.p2RightSideConfig.addWidget(self.topMonthTypeDrop, alignment=Qt.AlignmentFlag.AlignTop)
+        # month calculation type
+        self.p2RightSideConfig.addWidget(self.topMonthCountLabel, alignment=Qt.AlignmentFlag.AlignBottom)
+        self.p2RightSideConfig.addWidget(self.topMonthCountLine, alignment=Qt.AlignmentFlag.AlignTop)
+        # top months
+        self.p2RightSideConfig.addWidget(self.topQuarterTypeLabel, alignment=Qt.AlignmentFlag.AlignBottom)
+        self.p2RightSideConfig.addWidget(self.topQuarterTypeDrop, alignment=Qt.AlignmentFlag.AlignTop)
+        # quarter calculation type
+        self.p2RightSideConfig.addWidget(self.topQuarterCountLabel, alignment=Qt.AlignmentFlag.AlignBottom)
+        self.p2RightSideConfig.addWidget(self.topQuarterCountLine, alignment=Qt.AlignmentFlag.AlignTop)
+        # top quarters
+        self.p2RightSideConfig.addWidget(self.topYearLabel, alignment=Qt.AlignmentFlag.AlignBottom)
+        self.p2RightSideConfig.addWidget(self.topYearLine, alignment=Qt.AlignmentFlag.AlignTop)
+        # top years
+        self.p2RightSideConfig.addWidget(self.naTimeFormatLabel, alignment=Qt.AlignmentFlag.AlignBottom)
+        self.p2RightSideConfig.addWidget(self.naTimeFormatDrop, alignment=Qt.AlignmentFlag.AlignTop)
+        # time format (NA)
+
+    ### Page Two Layout Placement ###
+
+        self.p2TopLabelLayout.addStretch(1)
+        self.p2TopLabelLayout.addWidget(self.p2LeftSideLabel, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.p2TopLabelLayout.addStretch(1)
+        self.p2TopLabelLayout.addWidget(self.p2MiddleLabel, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.p2TopLabelLayout.addStretch(1)
+        self.p2TopLabelLayout.addWidget(self.p2RightSideLabel, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.p2TopLabelLayout.addStretch(1)
+        # adds the left middle and right side config labels
+
+        self.pageTwoLayout.addLayout(self.p2TopLabelLayout, 0, 0, 1, 3, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds the label layout to the top
+        self.pageTwoLayout.addItem(self.p2TopSpacer, 1, 0, 1, 3, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds the spacer to the top to gap the option labels
+
+        self.pageTwoLayout.addLayout(self.p2LeftSideConfig, 2, 0, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.pageTwoLayout.addLayout(self.p2MiddleConfig, 2, 1, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.pageTwoLayout.addLayout(self.p2RightSideConfig, 2, 2, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds the left, middle and right side config sections
+
+        self.pageTwoLayout.addItem(self.p2BotSpacer, 3, 0, 1, 3, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds the spacer to the bottom to gap the options and bottom buttons
+
+    ### Page Three Layouts ###
+
+        self.p3TopSpacer = QSpacerItem(100, 25)
+        # a spacer to create gap between the option labels and the options themselves
+        self.p3BotSpacer = QSpacerItem(100, 125)
+        # a spacer to create gap between the options and the buttons
+
+        self.p3LeftSideLabel = QLabel("Program Colors")
+        # label for the page 3 left config
+        self.p3LeftSideLabel.setToolTip("Colors used throughout the program")
+        # tooltip
+        self.p3LeftSideLabel.setFixedSize(225, 30)
+        # fixed size
+        self.p3LeftSideLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # centers the text
+
+        self.p3MiddleLabel = QLabel("Chart Sizing")
+        # label for the page 3 middle config
+        self.p3MiddleLabel.setToolTip("Options that change how the charts size things")
+        # tooltip
+        self.p3MiddleLabel.setFixedSize(225, 30)
+        # fixed size
+        self.p3MiddleLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # centers the text
+        
+        self.p3RightSideLabel = QLabel("Chart Colors")
+        # label for the page 3 right side config
+        self.p3RightSideLabel.setToolTip("Colors used for the chart visuals")
+        # tooltip
+        self.p3RightSideLabel.setFixedSize(225, 30)
+        # fixed size
+        self.p3RightSideLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # centers the text
+
+        self.p3TopLabelLayout = QHBoxLayout()
+        # sublayout for the top labels
+
+        self.p3LeftSideConfig = QVBoxLayout()
+        # layout for the left side of the config page (program colors)
+        self.p3MiddleConfig = QVBoxLayout()
+        # layout for the middle of the config page (post-processing/summary)
+        self.p3RightSideConfig = QVBoxLayout()
+        # layout for the right side of the config page (chart colors)
+
+    ### Page Three Left Config ###
+
+        self.windowColorLayout = QGridLayout()
+        # sublayout for the window color
+        self.windowColorLabel = QLabel("Window Color")
+        # label for window color
+        self.windowColorLabel.setToolTip("Changes the color of the overall window's background")
+        # tooltip
+        self.windowColorLine = QLineEdit()
+        # lineedit for window color
+        self.windowColorPicker = QPushButton()
+        # picker button for window color
+        self.windowColorPicker.clicked.connect(lambda: self.colorPick("Window", self.windowColorLine.text().strip()))
+        # clicking opens the color picker
+        self.windowColorReset = QPushButton("⟲")
+        # button to reset the color to default values
+        self.windowColorReset.clicked.connect(lambda: self.uiColorFunction("Window", self.defaultColorDict["Window"]))
+        # clicking calls the color function with default value
+
+        self.windowColorLayout.addWidget(self.windowColorLabel, 0, 0, 1, 2)
+        self.windowColorLayout.addWidget(self.windowColorPicker, 1, 0, 1, 1)
+        self.windowColorLayout.addWidget(self.windowColorLine, 1, 1, 1, 1)
+        self.windowColorLayout.addWidget(self.windowColorReset, 1, 2, 1, 1)
+        # adds to sublayout
+
+        self.windowTextColorLayout = QGridLayout()
+        # sublayout for the window text color
+        self.windowTextColorLabel = QLabel("Window Text Color")
+        # label for window text color
+        self.windowTextColorLabel.setToolTip("Changes the color of the text across the whole program")
+        # tooltip
+        self.windowTextColorLine = QLineEdit()
+        # lineedit for window text color
+        self.windowTextColorPicker = QPushButton()
+        # picker button for window text color
+        self.windowTextColorPicker.clicked.connect(lambda: self.colorPick("WindowText", self.windowTextColorLine.text().strip()))
+        # clicking opens the color picker
+        self.windowTextColorReset = QPushButton("⟲")
+        # button to reset the color to default values
+        self.windowTextColorReset.clicked.connect(lambda: self.uiColorFunction("WindowText", self.defaultColorDict["WindowText"]))
+        # clicking calls the color function with default value
+
+        self.windowTextColorLayout.addWidget(self.windowTextColorLabel, 0, 0, 1, 2)
+        self.windowTextColorLayout.addWidget(self.windowTextColorPicker, 1, 0, 1, 1)
+        self.windowTextColorLayout.addWidget(self.windowTextColorLine, 1, 1, 1, 1)
+        self.windowTextColorLayout.addWidget(self.windowTextColorReset, 1, 2, 1, 1)
+        # adds to sublayout
+
+        self.baseColorLayout = QGridLayout()
+        # sublayout for the base color 
+        self.baseColorLabel = QLabel("Base Color")
+        # label for base color
+        self.baseColorLabel.setToolTip("Changes the color of element backgrounds")
+        # tooltip
+        self.baseColorLine = QLineEdit()
+        # lineedit for base color
+        self.baseColorPicker = QPushButton()
+        # picker button for base color
+        self.baseColorPicker.clicked.connect(lambda: self.colorPick("Base", self.baseColorLine.text().strip()))
+        # clicking opens the color picker
+        self.baseColorReset = QPushButton("⟲")
+        # button to reset the color to default values
+        self.baseColorReset.clicked.connect(lambda: self.uiColorFunction("Base", self.defaultColorDict["Base"]))
+        # clicking calls the color function with default value
+
+        self.baseColorLayout.addWidget(self.baseColorLabel, 0, 0, 1, 2)
+        self.baseColorLayout.addWidget(self.baseColorPicker, 1, 0, 1, 1)
+        self.baseColorLayout.addWidget(self.baseColorLine, 1, 1, 1, 1)
+        self.baseColorLayout.addWidget(self.baseColorReset, 1, 2, 1, 1)
+        # adds to sublayout
+
+        self.textColorLayout = QGridLayout()
+        # sublayout for the text color
+        self.textColorLabel = QLabel("Text Color")
+        # label for text color
+        self.textColorLabel.setToolTip("Changes the color of text inside fields/elements")
+        # tooltip
+        self.textColorLine = QLineEdit()
+        # lineedit for text color
+        self.textColorPicker = QPushButton()
+        # picker button for text color
+        self.textColorPicker.clicked.connect(lambda: self.colorPick("Text", self.textColorLine.text().strip()))
+        # clicking opens the color picker
+        self.textColorReset = QPushButton("⟲")
+        # button to reset the color to default values
+        self.textColorReset.clicked.connect(lambda: self.uiColorFunction("Text", self.defaultColorDict["Text"]))
+        # clicking calls the color function with default value
+
+        self.textColorLayout.addWidget(self.textColorLabel, 0, 0, 1, 2)
+        self.textColorLayout.addWidget(self.textColorPicker, 1, 0, 1, 1)
+        self.textColorLayout.addWidget(self.textColorLine, 1, 1, 1, 1)
+        self.textColorLayout.addWidget(self.textColorReset, 1, 2, 1, 1)
+        # adds to sublayout
+
+        self.accentColorLayout = QGridLayout()
+        # sublayout for the accent color
+        self.accentColorLabel = QLabel("Accent Color")
+        # label for accent color
+        self.accentColorLabel.setToolTip("Changes the color of activated elements (buttons, input fields, etc)")
+        # tooltip
+        self.accentColorLine = QLineEdit()
+        # lineedit for accent color
+        self.accentColorPicker = QPushButton()
+        # picker button for accent color
+        self.accentColorPicker.clicked.connect(lambda: self.colorPick("Accent", self.accentColorLine.text().strip()))
+        # clicking opens the color picker
+        self.accentColorReset = QPushButton("⟲")
+        # button to reset the color to default values
+        self.accentColorReset.clicked.connect(lambda: self.uiColorFunction("Accent", self.defaultColorDict["Accent"]))
+        # clicking calls the color function with default value
+
+        self.accentColorLayout.addWidget(self.accentColorLabel, 0, 0, 1, 2)
+        self.accentColorLayout.addWidget(self.accentColorPicker, 1, 0, 1, 1)
+        self.accentColorLayout.addWidget(self.accentColorLine, 1, 1, 1, 1)
+        self.accentColorLayout.addWidget(self.accentColorReset, 1, 2, 1, 1)
+        # adds to sublayout
+
+        self.highlightColorLayout = QGridLayout()
+        # sublayout for the highlight color
+        self.highlightColorLabel = QLabel("Highlight Color")
+        # label for highlight color
+        self.highlightColorLabel.setToolTip("Changes the color of highlighted text")
+        # tooltip
+        self.highlightColorLine = QLineEdit()
+        # lineedit for highlight color
+        self.highlightColorPicker = QPushButton()
+        # picker button for highlight color
+        self.highlightColorPicker.clicked.connect(lambda: self.colorPick("Highlight", self.highlightColorLine.text().strip()))
+        # clicking opens the color picker
+        self.highlightColorReset = QPushButton("⟲")
+        # button to reset the color to default values
+        self.highlightColorReset.clicked.connect(lambda: self.uiColorFunction("Highlight", self.defaultColorDict["Highlight"]))
+        # clicking calls the color function with default value
+
+        self.highlightColorLayout.addWidget(self.highlightColorLabel, 0, 0, 1, 2)
+        self.highlightColorLayout.addWidget(self.highlightColorPicker, 1, 0, 1, 1)
+        self.highlightColorLayout.addWidget(self.highlightColorLine, 1, 1, 1, 1)
+        self.highlightColorLayout.addWidget(self.highlightColorReset, 1, 2, 1, 1)
+        # adds to sublayout
+
+        self.buttonTextColorLayout = QGridLayout()
+        # sublayout for the button text color
+        self.buttonTextColorLabel = QLabel("Button Text Color")
+        # label for button text color
+        self.buttonTextColorLabel.setToolTip("Changes the color of the text inside buttons")
+        # tooltip
+        self.buttonTextColorLine = QLineEdit()
+        # lineedit for button text
+        self.buttonTextColorPicker = QPushButton()
+        # picker button for button text color
+        self.buttonTextColorPicker.clicked.connect(lambda: self.colorPick("ButtonText", self.buttonTextColorLine.text().strip()))
+        # clicking opens the color picker
+        self.buttonTextColorReset = QPushButton("⟲")
+        # button to reset the color to default values
+        self.buttonTextColorReset.clicked.connect(lambda: self.uiColorFunction("ButtonText", self.defaultColorDict["ButtonText"]))
+        # clicking calls the color function with default value
+
+        self.buttonTextColorLayout.addWidget(self.buttonTextColorLabel, 0, 0, 1, 2)
+        self.buttonTextColorLayout.addWidget(self.buttonTextColorPicker, 1, 0, 1, 1)
+        self.buttonTextColorLayout.addWidget(self.buttonTextColorLine, 1, 1, 1, 1)
+        self.buttonTextColorLayout.addWidget(self.buttonTextColorReset, 1, 2, 1, 1)
+        # adds to sublayout
+        
+        self.p3LeftSideConfig.addLayout(self.windowColorLayout)
+        self.p3LeftSideConfig.addLayout(self.windowTextColorLayout)
+        self.p3LeftSideConfig.addLayout(self.baseColorLayout)
+        self.p3LeftSideConfig.addLayout(self.textColorLayout)
+        self.p3LeftSideConfig.addLayout(self.accentColorLayout)
+        self.p3LeftSideConfig.addLayout(self.highlightColorLayout)
+        self.p3LeftSideConfig.addLayout(self.buttonTextColorLayout)
+        # adds sublayouts
+
+    ### Page Three Middle Config ###
+
+        # self.chartFontSizeLayout = QGridLayout()
+        # sublayout for the chart font size
+        # self.chartFontSizeLabel = QLabel("Chart Font Size")
+        # label for chart font size
+        # self.chartFontSizeLabel.setToolTip("Changes the size of the font used inside charts")
+        # tooltip
+        # self.chartFontSizeLine = QLineEdit()
+        # lineedit for chart font size
+        # self.chartFontSizeLine.editingFinished.connect(lambda: self.uiChartFunction("ChartFont", self.chartFontSizeLine.text().strip()))
+        # done editing -> calls modifier
+        # self.chartFontSizeLine.setFixedSize(145, 30)
+        # fixed size
+        # self.chartFontSizeLine.setValidator(self.top100Validator)
+        # keeps to integers only, between 0-100
+
+        # self.chartFontSizeLayout.addWidget(self.chartFontSizeLabel, 0, 0, 1, 2)
+        # self.chartFontSizeLayout.addWidget(self.chartFontSizeLine, 1, 0, 1, 2)
+        # adds to sublayout
+
+        self.chartBarSizeLayout = QGridLayout()
+        # sublayout for the chart bar thickness
+        self.chartBarSizeLabel = QLabel("Chart Bar Thickness")
+        # label for chart bar thickness
+        self.chartBarSizeLabel.setToolTip("Changes the thickness of the bars in bar charts\nNote that it's relative, and they're scaled to fit by default\nDefault: 0.35, recommended range: 0.20 ~ 1.5")
+        # tooltip
+        self.chartBarSizeLine = QLineEdit()
+        # lineedit for chart bar thickness
+        self.chartBarSizeLine.editingFinished.connect(lambda: self.uiChartFunction("BarSize", self.chartBarSizeLine.text().strip()))
+        # done editing -> calls modifier
+        self.chartBarSizeLine.setFixedSize(145, 30)
+        # fixed size
+        self.chartBarSizeLine.setValidator(self.top100Validator)
+        # keeps to integers only, between 0-100
+
+        self.chartBarSizeLayout.addWidget(self.chartBarSizeLabel, 0, 0, 1, 2)
+        self.chartBarSizeLayout.addWidget(self.chartBarSizeLine, 1, 0, 1, 2)
+        # adds to sublayout
+
+        # self.p3MiddleConfig.addLayout(self.chartFontSizeLayout)
+        self.p3MiddleConfig.addLayout(self.chartBarSizeLayout)
+        # adds sublayouts
+
+    ### Page Three Right Config ###
+
+        self.chartBarColorLayout = QGridLayout()
+        # sublayout for the chart bar color
+        self.chartBarColorLabel = QLabel("Bar Color")
+        # label for chart bar color
+        self.chartBarColorLabel.setToolTip("Changes the color of the bars in the bar charts")
+        # tooltip
+        self.chartBarColorLine = QLineEdit()
+        # lineedit for chart bar color
+        self.chartBarColorPicker = QPushButton()
+        # picker button for chart bar color
+        self.chartBarColorPicker.clicked.connect(lambda: self.colorPick("ChartBar", self.chartBarColorLine.text().strip()))
+        # clicking opens the color picker
+        self.chartBarColorReset = QPushButton("⟲")
+        # button to reset the color to default values
+        self.chartBarColorReset.clicked.connect(lambda: self.uiColorFunction("ChartBar", self.defaultColorDict["ChartBar"]))
+        # clicking calls the color function with default value
+
+        self.chartBarColorLayout.addWidget(self.chartBarColorLabel, 0, 0, 1, 2)
+        self.chartBarColorLayout.addWidget(self.chartBarColorPicker, 1, 0, 1, 1)
+        self.chartBarColorLayout.addWidget(self.chartBarColorLine, 1, 1, 1, 1)
+        self.chartBarColorLayout.addWidget(self.chartBarColorReset, 1, 2, 1, 1)
+        # adds to sublayout
+
+        self.chartTextColorLayout = QGridLayout()
+        # sublayout for the chart text color
+        self.chartTextColorLabel = QLabel("Chart Text Color")
+        # label for chart text color
+        self.chartTextColorLabel.setToolTip("Changes the color of the chart texts")
+        # tooltip
+        self.chartTextColorLine = QLineEdit()
+        # lineedit for chart text color
+        self.chartTextColorPicker = QPushButton()
+        # picker button for chart text color
+        self.chartTextColorPicker.clicked.connect(lambda: self.colorPick("ChartText", self.chartTextColorLine.text().strip()))
+        # clicking opens the color picker
+        self.chartTextColorReset = QPushButton("⟲")
+        # button to reset the color to default values
+        self.chartTextColorReset.clicked.connect(lambda: self.uiColorFunction("ChartText", self.defaultColorDict["ChartText"]))
+        # clicking calls the color function with default value
+
+        self.chartTextColorLayout.addWidget(self.chartTextColorLabel, 0, 0, 1, 2)
+        self.chartTextColorLayout.addWidget(self.chartTextColorPicker, 1, 0, 1, 1)
+        self.chartTextColorLayout.addWidget(self.chartTextColorLine, 1, 1, 1, 1)
+        self.chartTextColorLayout.addWidget(self.chartTextColorReset, 1, 2, 1, 1)
+        # adds to sublayout
+        
+        self.chartLineColorLayout = QGridLayout()
+        # sublayout for the chart lines' color
+        self.chartLineColorLabel = QLabel("Chart Line Color")
+        # label for chart line color
+        self.chartLineColorLabel.setToolTip("Changes the color of the outlines of the charts/overview pages")
+        # tooltip
+        self.chartLineColorLine = QLineEdit()
+        # lineedit for chart line color
+        self.chartLineColorPicker = QPushButton()
+        # picker button for chart line color
+        self.chartLineColorPicker.clicked.connect(lambda: self.colorPick("ChartLines", self.chartLineColorLine.text().strip()))
+        # clicking opens the color picker
+        self.chartLineColorReset = QPushButton("⟲")
+        # button to reset the color to default values
+        self.chartLineColorReset.clicked.connect(lambda: self.uiColorFunction("ChartLines", self.defaultColorDict["ChartLines"]))
+        # clicking calls the color function with default value
+
+        self.chartLineColorLayout.addWidget(self.chartLineColorLabel, 0, 0, 1, 2)
+        self.chartLineColorLayout.addWidget(self.chartLineColorPicker, 1, 0, 1, 1)
+        self.chartLineColorLayout.addWidget(self.chartLineColorLine, 1, 1, 1, 1)
+        self.chartLineColorLayout.addWidget(self.chartLineColorReset, 1, 2, 1, 1)
+        # adds to sublayout
+
+        self.chartGridColorLayout = QGridLayout()
+        # sublayout for the chart grids' color
+        self.chartGridColorLabel = QLabel("Chart Grid Color")
+        # label for chart line color
+        self.chartGridColorLabel.setToolTip("Changes the color of the chart grids")
+        # tooltip
+        self.chartGridColorLine = QLineEdit()
+        # lineedit for chart line color
+        self.chartGridColorPicker = QPushButton()
+        # picker button for chart line color
+        self.chartGridColorPicker.clicked.connect(lambda: self.colorPick("ChartGrids", self.chartGridColorLine.text().strip()))
+        # clicking opens the color picker
+        self.chartGridColorReset = QPushButton("⟲")
+        # button to reset the color to default values
+        self.chartGridColorReset.clicked.connect(lambda: self.uiColorFunction("ChartGrids", self.defaultColorDict["ChartGrids"]))
+        # clicking calls the color function with default value
+
+        self.chartGridColorLayout.addWidget(self.chartGridColorLabel, 0, 0, 1, 2)
+        self.chartGridColorLayout.addWidget(self.chartGridColorPicker, 1, 0, 1, 1)
+        self.chartGridColorLayout.addWidget(self.chartGridColorLine, 1, 1, 1, 1)
+        self.chartGridColorLayout.addWidget(self.chartGridColorReset, 1, 2, 1, 1)
+        # adds to sublayout
+
+        self.chartFaceColorLayout = QGridLayout()
+        # sublayout for the chart faces' color
+        self.chartFaceColorLabel = QLabel("Chart Face Color")
+        # label for chart line color
+        self.chartFaceColorLabel.setToolTip("Changes the color of the chart background")
+        # tooltip
+        self.chartFaceColorLine = QLineEdit()
+        # lineedit for chart line color
+        self.chartFaceColorPicker = QPushButton()
+        # picker button for chart line color
+        self.chartFaceColorPicker.clicked.connect(lambda: self.colorPick("ChartFace", self.chartFaceColorLine.text().strip()))
+        # clicking opens the color picker
+        self.chartFaceColorReset = QPushButton("⟲")
+        # button to reset the color to default values
+        self.chartFaceColorReset.clicked.connect(lambda: self.uiColorFunction("ChartFace", self.defaultColorDict["ChartFace"]))
+        # clicking calls the color function with default value
+
+        self.chartFaceColorLayout.addWidget(self.chartFaceColorLabel, 0, 0, 1, 2)
+        self.chartFaceColorLayout.addWidget(self.chartFaceColorPicker, 1, 0, 1, 1)
+        self.chartFaceColorLayout.addWidget(self.chartFaceColorLine, 1, 1, 1, 1)
+        self.chartFaceColorLayout.addWidget(self.chartFaceColorReset, 1, 2, 1, 1)
+        # adds to sublayout
+
+        self.chartTrueColorLayout = QGridLayout()
+        # sublayout for the chart True color
+        self.chartTrueColorLabel = QLabel("Pie True Color")
+        # label for chart line color
+        self.chartTrueColorLabel.setToolTip("Changes the color of the pie charts' 'True' values")
+        # tooltip
+        self.chartTrueColorLine = QLineEdit()
+        # lineedit for chart line color
+        self.chartTrueColorPicker = QPushButton()
+        # picker button for chart line color
+        self.chartTrueColorPicker.clicked.connect(lambda: self.colorPick("ChartTrue", self.chartTrueColorLine.text().strip()))
+        # clicking opens the color picker
+        self.chartTrueColorReset = QPushButton("⟲")
+        # button to reset the color to default values
+        self.chartTrueColorReset.clicked.connect(lambda: self.uiColorFunction("ChartTrue", self.defaultColorDict["ChartTrue"]))
+        # clicking calls the color function with default value
+
+        self.chartTrueColorLayout.addWidget(self.chartTrueColorLabel, 0, 0, 1, 2)
+        self.chartTrueColorLayout.addWidget(self.chartTrueColorPicker, 1, 0, 1, 1)
+        self.chartTrueColorLayout.addWidget(self.chartTrueColorLine, 1, 1, 1, 1)
+        self.chartTrueColorLayout.addWidget(self.chartTrueColorReset, 1, 2, 1, 1)
+        # adds to sublayout
+
+        self.chartFalseColorLayout = QGridLayout()
+        # sublayout for the chart False color
+        self.chartFalseColorLabel = QLabel("Pie False Color")
+        # label for chart line color
+        self.chartFalseColorLabel.setToolTip("Changes the color of the pie charts' 'False' values")
+        # tooltip
+        self.chartFalseColorLine = QLineEdit()
+        # lineedit for chart line color
+        self.chartFalseColorPicker = QPushButton()
+        # picker button for chart line color
+        self.chartFalseColorPicker.clicked.connect(lambda: self.colorPick("ChartFalse", self.chartFalseColorLine.text().strip()))
+        # clicking opens the color picker
+        self.chartFalseColorReset = QPushButton("⟲")
+        # button to reset the color to default values
+        self.chartFalseColorReset.clicked.connect(lambda: self.uiColorFunction("ChartFalse", self.defaultColorDict["ChartFalse"]))
+        # clicking calls the color function with default value
+
+        self.chartFalseColorLayout.addWidget(self.chartFalseColorLabel, 0, 0, 1, 2)
+        self.chartFalseColorLayout.addWidget(self.chartFalseColorPicker, 1, 0, 1, 1)
+        self.chartFalseColorLayout.addWidget(self.chartFalseColorLine, 1, 1, 1, 1)
+        self.chartFalseColorLayout.addWidget(self.chartFalseColorReset, 1, 2, 1, 1)
+        # adds to sublayout
+
+        self.p3RightSideConfig.addLayout(self.chartBarColorLayout)
+        self.p3RightSideConfig.addLayout(self.chartTextColorLayout)
+        self.p3RightSideConfig.addLayout(self.chartLineColorLayout)
+        self.p3RightSideConfig.addLayout(self.chartGridColorLayout)
+        self.p3RightSideConfig.addLayout(self.chartFaceColorLayout)
+        self.p3RightSideConfig.addLayout(self.chartTrueColorLayout)
+        self.p3RightSideConfig.addLayout(self.chartFalseColorLayout)
+        # adds sublayouts
+
+    ### Page Three Layout Placement ###
+
+        self.p3TopLabelLayout.addStretch(1)
+        self.p3TopLabelLayout.addWidget(self.p3LeftSideLabel, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.p3TopLabelLayout.addStretch(1)
+        self.p3TopLabelLayout.addWidget(self.p3MiddleLabel, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.p3TopLabelLayout.addStretch(1)
+        self.p3TopLabelLayout.addWidget(self.p3RightSideLabel, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.p3TopLabelLayout.addStretch(1)
+        # adds the left middle and right side config labels
+
+        self.pageThreeLayout.addLayout(self.p3TopLabelLayout, 0, 0, 1, 3, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds the top labels
+        self.pageThreeLayout.addItem(self.p3TopSpacer, 1, 0, 1, 3, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds the spacer to the top to gap the option labels
+
+        self.pageThreeLayout.addLayout(self.p3LeftSideConfig, 2, 0, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.pageThreeLayout.addLayout(self.p3MiddleConfig, 2, 1, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.pageThreeLayout.addLayout(self.p3RightSideConfig, 2, 2, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds the left, middle and right side config sections
+
+        self.pageThreeLayout.addItem(self.p3BotSpacer, 3, 0, 1, 3, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds the spacer to the bottom to gap the options and bottom buttons
+
+    ### Page Three Sizing ###
+
+        self.colorLines = [self.windowColorLine, self.windowTextColorLine, self.baseColorLine, self.textColorLine, self.accentColorLine,
+                        self.highlightColorLine, self.buttonTextColorLine, self.chartBarColorLine, self.chartTextColorLine,
+                        self.chartLineColorLine, self.chartGridColorLine, self.chartFaceColorLine, self.chartTrueColorLine, self.chartFalseColorLine]
+        # a list of color-related QEditLines
+
+        self.colorPickers = [self.windowColorPicker, self.windowTextColorPicker, self.baseColorPicker, self.textColorPicker, self.accentColorPicker,
+                        self.highlightColorPicker, self.buttonTextColorPicker, self.chartBarColorPicker, self.chartTextColorPicker,
+                        self.chartLineColorPicker, self.chartGridColorPicker, self.chartFaceColorPicker, self.chartTrueColorPicker, self.chartFalseColorPicker]
+        # a list of color picker QPushButtons
+
+        self.colorResets = [self.windowColorReset, self.windowTextColorReset, self.baseColorReset, self.textColorReset, self.accentColorReset,
+                        self.highlightColorReset, self.buttonTextColorReset, self.chartBarColorReset, self.chartTextColorReset,
+                        self.chartLineColorReset, self.chartGridColorReset, self.chartFaceColorReset, self.chartTrueColorReset, self.chartFalseColorReset]
+        # a list of color reset QPushButtons
+
+        for line in self.colorLines:
+        # goes through the hex code line list
+            line.setFixedSize(145, 30)
+            # applies the same size
+            line.setToolTip("Currently applied color")
+            # applies the same tooltip
+            line.setReadOnly(True)
+            # enforces read-only (editing directly not supported)
+
+        for button in self.colorPickers:
+        # goes through the picker button list
+            button.setFixedSize(30, 30)
+            # applies the same size
+            button.setToolTip("Open the color picker")
+            # applies the same tooltip
+
+        for button in self.colorResets:
+        # goes through the reset button list
+            button.setFixedSize(30, 30)
+            # applies the same size
+            button.setToolTip("Reset to default color")
+            # applies the same tooltip
+
+    ### Variables ###
+
+        self.colorElementMap: dict[str, dict[str, QPushButton | QLineEdit | QPalette.ColorRole | None]] = {
+            "Window": {"picker": self.windowColorPicker, "line": self.windowColorLine, "colorRole": QPalette.ColorRole.Window},
+            "WindowText": {"picker": self.windowTextColorPicker, "line": self.windowTextColorLine, "colorRole": QPalette.ColorRole.WindowText},
+            "Base": {"picker": self.baseColorPicker, "line": self.baseColorLine, "colorRole": QPalette.ColorRole.Base},
+            "Text": {"picker": self.textColorPicker, "line": self.textColorLine, "colorRole": QPalette.ColorRole.Text},
+            "Accent": {"picker": self.accentColorPicker, "line": self.accentColorLine, "colorRole": QPalette.ColorRole.Accent},
+            "Highlight": {"picker": self.highlightColorPicker, "line": self.highlightColorLine, "colorRole": QPalette.ColorRole.Highlight},
+            "ButtonText": {"picker": self.buttonTextColorPicker, "line": self.buttonTextColorLine, "colorRole": QPalette.ColorRole.ButtonText},
+            "ChartBar": {"picker": self.chartBarColorPicker, "line": self.chartBarColorLine, "colorRole": None},
+            "ChartText": {"picker": self.chartTextColorPicker, "line": self.chartTextColorLine, "colorRole": None},
+            "ChartLines": {"picker": self.chartLineColorPicker, "line": self.chartLineColorLine, "colorRole": None},
+            "ChartGrids": {"picker": self.chartGridColorPicker, "line": self.chartGridColorLine, "colorRole": None},
+            "ChartFace": {"picker": self.chartFaceColorPicker, "line": self.chartFaceColorLine, "colorRole": None},
+            "ChartTrue": {"picker": self.chartTrueColorPicker, "line": self.chartTrueColorLine, "colorRole": None},
+            "ChartFalse": {"picker": self.chartFalseColorPicker, "line": self.chartFalseColorLine, "colorRole": None},
+        }
+        # a map of color element names to their picker button and line
+
+        self.spotifyZips = {}
+        # dict to store references to Spotify .zip files and their paths
+        self.dsiExportDate = None
+        # timestamp to show when the last DSI export was performed
+
+        self.selectedStartDate = None
+        self.selectedEndDate = None
+        # end and start date timestamps
+
+        self.saveKeybind = QShortcut(QKeySequence("Ctrl+S"), self)
+        # stores a keybind for Ctrl + S
+        self.saveKeybind.activated.connect(lambda: self.shaConfigWrite(True))
+        # pressing Ctrl + S calls the config write function
+
+    ### Signal Connects ###
 
         self.labelSwap.connect(self.statusLabelSwap)
         # connects the pyqt signal to the function responsible for swapping the status label
         self.chartSignal.connect(self.startCharterWindow)
         # connects the pyqt signal to the function responsible for starting the charter window
-        self.chartButton.clicked.connect(lambda: print("yo"))
-        # does nothing functional yet, will later run the chart configuration (visuals)
+        self.saveConfigSignal.connect(lambda: self.shaConfigWrite(True))
+        # connects the save config signal to the config writer function
+
+    ### Button Connects ###
+
+        self.leftBottomButton.clicked.connect(lambda: print("yo"))
+        # does nothing functional (yet?)
         self.startButton.clicked.connect(self.startSHAprocess)
         # connects the buttons to their commands
         self.folderButton.clicked.connect(lambda: os.startfile(configFolderPath))
         # opens the directory where the files need to go to)
-        self.saveConfigSignal.connect(self.shaConfigWrite)
-        # connects the save config signal to the config writer function
 
-        self.checkUpdate()
+    ### Run ###
+
+        QTimer.singleShot(50, self.checkUpdate)
         # runs the update check first
-        QTimer.singleShot(50, self.shaConfigManager)
+        QTimer.singleShot(500, self.shaConfigManager)
         # runs the SHA configuration manager when the UI is done loading
-        QTimer.singleShot(50, self.show)
-        # once the UI is done, shows the window
+        QTimer.singleShot(750, self.startProgressWindow)
+        # runs the progress window starter after a small amount of time
 
 ### Status Label Swap ###
 
-    def statusLabelSwap(self, text:str):
+    def statusLabelSwap(self, text: str):
         """Function to change the current status label"""
         self.statusLabel.setText(text)
         # sets the text to match
+
+### Page Mover ###
+
+    def mainPageMover(self, direction: str):
+        """Function to change the current main page view"""
+
+        if not 3 >= self.currentMainPage >= 1:
+        # if the main page isn't between 1 and 3 (inclusive) somehow
+            self.currentMainPage = 2
+            # overrides to 2
+
+        if direction == "Left":
+        # moving left
+            self.currentMainPage -= 1
+            # subtracts one
+            self.pageRightButton.setEnabled(True)
+            # forces the right button to be enabled (if going left, right must be available)
+            if self.currentMainPage == 1:
+            # if that results in the page being 1 (left)
+                self.pageLeftButton.setEnabled(False)
+                # disables the left button (can't go further left)
+        else:
+        # moving right
+            self.currentMainPage += 1
+            # adds one
+            self.pageLeftButton.setEnabled(True)
+            # forces the left button to be enabled (if going right, left must be available)
+            if self.currentMainPage == 3:
+            # if that results in the page being 3 (right)
+                self.pageRightButton.setEnabled(False)
+                # disables the right button (can't go further right)
+
+        self.mainPageStack.setCurrentWidget(self.pageNumWidgetDict[self.currentMainPage])
+        # sets the current widget to the dictionary-matched number (1, 2, 3)
+        self.pageIndicatorLabel.setText(f"{self.pageNumLabelDict[self.currentMainPage]}")
+        # sets the page indicator text to display the matching text
+
+        if self.pageLeftButton.isEnabled():
+        # if the button isn't off
+            self.pageLeftButton.setToolTip(self.pageNumLabelDict[self.currentMainPage - 1])
+            # sets the tooltip to match the name of the page to the left of the active page
+        else:
+        # button is off
+            self.pageLeftButton.setToolTip("No more pages to travel to")
+            # tooltip
+
+        if self.pageRightButton.isEnabled():
+        # if the button isn't off
+            self.pageRightButton.setToolTip(self.pageNumLabelDict[self.currentMainPage + 1])
+            # sets the tooltip to match the name of the page to the right of the active page
+        else:
+        # button is off
+            self.pageRightButton.setToolTip("No more pages to travel to")
+            # tooltip
 
 ### Update Check ###
 
@@ -667,7 +1741,7 @@ class starterWindow(QWidget):
         """Function that checks if there's a new version of the program"""
 
         try:
-        # tries to get tags
+        # try, may kaboom
             gitTags = requests.get(
                 gURL,
                 headers={"User-Agent": "SHA"},
@@ -713,12 +1787,208 @@ class starterWindow(QWidget):
                 self.versionTag.setText(f"SHA v{self.version}\nUpdate check failed")
                 # error prompt
         except:
-        # didn't go through at all
+        # kaboom
             self.versionTag.setText(f"SHA v{self.version}\nUpdate check failed")
             # error prompt
 
-        self.summaryValidCheck()
-        # runs the next part (checks the summary status)
+        self.prerequisiteChecker(False)
+        # runs the next stage (check files)
+
+### Chart Modifier ###
+
+    def uiChartFunction(self, element: str, modifier: str):
+        """Function to modify chart-related UI elements and the dictionary"""
+
+        try:
+        # try, may kaboom
+            modifier = float(modifier)
+            # converts the (string) to a float
+        except:
+        # kaboom
+            return
+            # stops (doesn't save)
+
+        self.colorDict[element] = modifier
+        # sets the element's modifier to match
+
+### Color Setter ###
+
+    def uiColorFunction(self, element: str, color: str = None):
+        """Function to re-color the UI elements and modify current color dict accordingly"""
+
+        if color:
+        # if a color was passed
+            if color.startswith("#") and len(color) == 7:
+            # if the color fits the hex code requirements (7 length with # starting)
+                self.colorDict[element] = color
+                # sets the element reference to the new selected color
+            elif not color.startswith("#") and len(color) == 6:
+            # if the color fits the non-hex code requirements (6 length with no # starting)
+                color = f"#{color}"
+                # adds the # prefix to form a hex code
+                self.colorDict[element] = color
+                # sets the element reference to the new selected color
+
+        if element == "All":
+        # if requesting to set ALL color elements' colors (startup, full refresh)
+            for name, nameDict in self.colorElementMap.items():
+            # cycles through the element map's items (elements and dictionaries)
+                setColor = self.colorDict[name]
+                # grabs the color hex of the matching element by name
+                setPicker = nameDict["picker"]
+                # grabs the picker button reference
+                setPicker.setStyleSheet(f"background-color: {setColor};")
+                # sets the color of the picker button
+                setLine = nameDict["line"]
+                # grabs the lineedit reference
+                setLine.setText(setColor)
+                # sets the color hex code in the lineedit field
+                self.colorPaletteElements(name, setColor)
+                # calls the palette updater to set the matching element to that color
+        else:
+        # if requesting a specific one
+            if not color:
+            # if a color wasn't passed
+                color = self.colorDict[element]
+                # grabs the color from the existing colors
+            setPicker = self.colorElementMap[element]["picker"]
+            # grabs the picker button reference
+            setPicker.setStyleSheet(f"background-color: {color};")
+            # sets the color of the picker button
+            setLine = self.colorElementMap[element]["line"]
+            # grabs the lineedit reference
+            setLine.setText(color)
+            # sets the color hex code in the lineedit field
+            self.colorPaletteElements(element, color)
+            # calls the palette updater to set the matching element to that color
+            
+        self.labelSwap.emit("Please configure your Spotify Analyser options\nFor any extra information, hover over any text field!")
+        # user inform label swap to informative
+        self.show()
+        # once the UI is done being recolored, enable display
+
+### Apply Color To Elements ###
+
+    def colorPaletteElements(self, element: str, color: str):
+        """Function to color the UI elements according to the desired color"""
+        try:
+        # try, may kaboom
+            if self.colorElementMap[element].get("colorRole"):
+            # if the given element has a QPalette.ColorRole entry (None for other elements)
+                self.uiPalette.setColor(self.colorElementMap[element]["colorRole"], QColor(color))
+                # grabs the color role entry and color, updates the reference palette color
+                self.setPalette(self.uiPalette)
+                # applies the reference palette to the whole window
+        except:
+        # kaboom
+            pass
+            # does nothing (can't really do anything, never had this happen anyway)
+
+### Startup ###
+
+    def prerequisiteChecker(self, rerun: bool):
+        """Function to perform pre-start checks"""
+
+        if not rerun:
+        # re-run means it's running as a zip file checker
+            if os.path.isfile(dsiTotalTimePath):
+            # if the totalTimes.json file exists at all
+                try:
+                # try, may kaboom
+                    with open(dsiTotalTimePath, "r", encoding="utf-8") as dsiT:
+                    # opens the file
+                        dsiTimes = dict(json.load(dsiT))
+                        # loads to variable
+                        self.dsiExportDate = datetime.datetime.fromtimestamp(dsiTimes.get("timestamp", None))
+                        # grabs the timestamp when it was written (if it exists)
+                except:
+                # kaboom
+                    pass
+                    # non-essential QoL feature, can skip
+
+        if self.dsiExportDate:
+        # if the stamp was set correctly
+            dsiStamp = StageFourStrftimeHelper(self.dsiExportDate)
+            # calls the strftime function to convert the export date to the matching format
+            dsiHoverStamp = pd.Timestamp(self.dsiExportDate).strftime(" %H:%M:%S").replace(" 0", " ").strip()
+            # turns the export date into hours:minutes:seconds to display in the hover
+            self.dsiExportDateLabel.setText(f"Last: {dsiStamp}")
+            # sets the label text to match
+            self.dsiExportDateLabel.setToolTip(f"Exact: {dsiHoverStamp}\nThe last time a DSI export was performed (according to existing files)")
+            # sets the tooltip text to match
+
+        self.spotifyZips = selectDataZip()
+        # runs the zip selector, which returns the zip file path(s)
+
+        if len(self.spotifyZips) > 0:
+        # if there's at least 1 zip file found
+            for zipfile in self.spotifyZips.keys():
+            # goes through the dictionary's file names
+                self.fileSelectOptions.append(zipfile)
+                # adds each file's name to the list of options
+
+        if len(self.fileSelectOptions) > 0:
+        # if the list has more than 0 items
+            lastFile = self.fileSelectOptions.pop(len(self.fileSelectOptions) - 1)
+            # grabs the last file, removes from options
+            self.fileSelectDrop.addItem(lastFile)
+            # sets the last element as the default selection
+
+            if len(self.fileSelectOptions) > 0:
+            # if it's still more than 0 items long (more than 1 file existed in total)
+                self.fileSelectDrop.addItems(self.fileSelectOptions)
+                # adds all the rest
+        else:
+        # list has 0 items
+            self.missingHistoryFile()
+            # calls the missing history file prompt function
+            
+        if not rerun:
+        # re-run means it's running as a zip file checker
+            self.summaryValidCheck()
+            # runs the next part (checks the summary status)
+
+### Missing Streaming History File ###
+
+    def missingHistoryFile(self):
+        """Function to display a warning about missing history file(s)"""
+
+        ab = QMessageBox.question(self, "No Streaming History File!", 
+            f"No Spotify streaming history file found!\nPlease ensure the 'my_spotify_data.zip' file is placed in:\n '{configFolderPath}'!\n\nYou can press the '...' button next to 'Start' to open the correct folder",
+            QMessageBox.StandardButton.Ok, QMessageBox.StandardButton.Ok)
+        # prompts user to inform of missing file
+        if ab == QMessageBox.StandardButton.Ok:
+        # when user closes window
+            return
+            # stops
+
+### Open Calendar Window ###
+
+    def openCalendarView(self, button: RichPushButton, mouseButton: str):
+        """Function that opens/acts on the respective calendar view for date selection based on button press"""
+
+        if mouseButton == "Right":
+        # right mouse button = reset calendar date
+
+            if button == self.dateStartCalendarButton:
+            # start date calendar
+                self.dateStartCalendarButton.setText("")
+                # resets the text
+            elif button == self.dateEndCalendarButton:
+            # end date calendar
+                self.dateEndCalendarButton.setText("")
+                # resets the text
+            return
+            # stops (doesn't proceed to open the calendar)
+
+        if button == self.dateStartCalendarButton:
+        # not right click for start date calendar
+            self.dateStartCalendarWindow.open()
+            # runs (starts) the window
+        elif button == self.dateEndCalendarButton:
+        # not right click for end date calendar
+            self.dateEndCalendarWindow.open()
+            # runs (starts) the window
 
 ### Check Summary Pre-requisites
 
@@ -766,7 +2036,7 @@ class starterWindow(QWidget):
         """Function that reads the config file"""
         global cfgPlatform, cfgStartReason, cfgEndReason, cfgShuffle, cfgSkipped, cfgOffline, runCharter, dsiExport, useFullPeriod, yearsAvailable, dateFormat
         global topSelectionType, topTrackCount, topTimeFormat, topArtistCount, topAlbumCount, topMonthCount, topYearCount, topHistoricalCount, individualMonths
-        global individualQuarters, topQuarterCount
+        global individualQuarters, topQuarterCount, useCustomPeriod
         # global -> local
 
         cfgPlatform = bool(shaConfig.get("platform", False))
@@ -790,17 +2060,25 @@ class starterWindow(QWidget):
         individualQuarters = bool(shaConfig.get("individualQuarters", False))
         topQuarterCount = int(shaConfig.get("topQuarterCount", 4))
         topYearCount = int(shaConfig.get("topYearCount", 3))
-        useFullPeriod = str(shaConfig.get("fullDates", "50%"))
+        useFullPeriod = str(shaConfig.get("fullDates", "Latest"))
+        useCustomPeriod = int(shaConfig.get("fullDateP", 50))
         yearsAvailable = list(shaConfig.get("dataYears", []))
         dateFormat = str(shaConfig.get("dateFormat", "Day"))
         # right side config options
+
+        spotifyFile = str(shaConfig.get("spotifyFile", None))
+        # the spotify file, if one exists
+        if spotifyFile and spotifyFile in self.fileSelectOptions:
+        # if there's a file selected and it matches one of the filenames in the list (selected is removed)
+            self.fileSelectDrop.setCurrentText(spotifyFile)
+            # sets the file selector dropdown to match the last used one
 
         runCharter = bool(shaConfig.get("runCharter", True))
         dsiExport = bool(shaConfig.get("dsiExport", False))
         # bottom config options
 
-        self.shaConfigPlace()
-        # runs the config placer to place the values
+        self.colorConfigRead()
+        # runs the color config reader to grab user-customised values
 
     def shaConfigRun(self):
         """Function that displays the configuration options"""
@@ -829,7 +2107,9 @@ class starterWindow(QWidget):
                 "individualQuarters": False,
                 "topQuarterCount": 4,
                 "topYearCount": 3,
-                "fullDates": "50%",
+                "fullDates": "Current",
+                "fullDateP": 50,
+                "spotifyFile": None,
                 "dataYears": [],
                 "dateFormat": "Day"
             }
@@ -840,6 +2120,8 @@ class starterWindow(QWidget):
 
     def shaConfigPlace(self):
         """Function that passes read/default values to the option window"""
+        global topSelectionType, topTimeFormat, useFullPeriod
+        # global -> local
 
         self.labelSwap.emit("Setting configured options...")
         # user inform
@@ -852,6 +2134,10 @@ class starterWindow(QWidget):
         self.offlineCheck.setChecked(cfgOffline)
         # sets the left side variables
 
+        if topSelectionType not in self.topSelectionOptions:
+        # if the selection doesn't exist in the list of options
+            topSelectionType = self.topSelectionOptions[0]
+            # grabs the 0th element to use instead
         self.topSelectionDrop.addItem(topSelectionType)
         # adds the selected item first (to make it default selected)
         self.topSelectionOptions.remove(topSelectionType)
@@ -859,6 +2145,10 @@ class starterWindow(QWidget):
         self.topSelectionDrop.addItems(self.topSelectionOptions)
         # adds the remaining items via the list
 
+        if topTimeFormat not in self.topTimeFormatOptions:
+        # if the selection doesn't exist in the list of options
+            topTimeFormat = self.topTimeFormatOptions[0]
+            # grabs the 0th element to use instead
         self.topTimeFormatDrop.addItem(topTimeFormat)
         # adds the selected item first (to make it default selected)
         self.topTimeFormatOptions.remove(topTimeFormat)
@@ -901,15 +2191,21 @@ class starterWindow(QWidget):
         self.topMonthCountLine.setText(str(topMonthCount))
         self.topQuarterCountLine.setText(str(topQuarterCount))
         self.topYearLine.setText(str(topYearCount))
+        self.useCustomPeriodLine.setText(str(useCustomPeriod))
+        # sets the numbers from the config to the edit lines
 
+        if useFullPeriod not in self.useFullPeriodOptions:
+        # if the selection doesn't exist in the list of options
+            useFullPeriod = self.useFullPeriodOptions[0]
+            # grabs the 0th element to use instead
         self.useFullPeriodDrop.addItem(useFullPeriod)
         # adds the selected item first (to make it default selected)
         self.useFullPeriodOptions.remove(useFullPeriod)
         # removes it from the list of options
         self.useFullPeriodDrop.addItems(self.useFullPeriodOptions)
         # adds the remaining items via list
-        
-        self.yearOverrideDrop.addItem("Default")
+
+        self.yearOverrideDrop.addItem("-")
         # adds the default selection
         if len(yearsAvailable) > 0:
         # if the list of years has anything
@@ -922,7 +2218,7 @@ class starterWindow(QWidget):
             self.yearOverrideDrop.setEnabled(False)
             # disables the selection
 
-        selectedNAtimeFormat = self.naTimeFormatOptDict[dateFormat]
+        selectedNAtimeFormat = self.naTimeFormatOptDict.get(dateFormat, "Day")
         # gets the dictionary value matching the date format (Day -> DD.MM.YYYY, Month -> MM.DD.YYYY, Year -> YYYY.MM.DD)
         try:
         # tries (list remove fail -> valueError -> kaboom)
@@ -937,14 +2233,20 @@ class starterWindow(QWidget):
         self.naTimeFormatDrop.addItems(self.naTimeFormatOptions)
         # adds the remaining items from the list of format options (worst case, there's no match -> adds all at once, out of order)
 
-        self.labelSwap.emit("Please configure your Spotify Analyser options\nFor any extra information, hover over any text field!")
-        # user inform label swap to informative
+        # self.chartFontSizeLine.setText(str(self.colorDict.get("ChartFont", 14)))
+        self.chartBarSizeLine.setText(str(self.colorDict.get("BarSize", 0.35)))
+        # sets the chart size variables to text
 
-    def shaConfigWrite(self):
+        self.uiColorFunction("All")
+        # runs the next stage (re-color UI)
+
+### SHA Config Writer ###
+
+    def shaConfigWrite(self, write: bool = True):
         """Function that grabs the currently set options and stores them globally + in-file"""
-        global shaConfig, cfgPlatform, cfgStartReason, cfgEndReason, cfgShuffle, cfgSkipped, cfgOffline, runCharter, dsiExport, useFullPeriod, topYearOR, dateFormat, yearsAvailable
+        global shaConfig, cfgPlatform, cfgStartReason, cfgEndReason, cfgShuffle, cfgSkipped, cfgOffline, runCharter, dsiExport, useFullPeriod, useCustomPeriod, dateFormat, yearsAvailable
         global topSelectionType, topTrackCount, topTimeFormat, topArtistCount, topAlbumCount, topMonthCount, topYearCount, topHistoricalCount
-        global individualMonths, individualQuarters, topQuarterCount
+        global individualMonths, individualQuarters, topQuarterCount, dateStartOR, dateEndOR, topYearOR
         # global -> local
 
         runCharter = self.charterCheck.isChecked()
@@ -960,13 +2262,13 @@ class starterWindow(QWidget):
         # grabs the checkbox statuses (left)
 
         for lineedit in [self.topTrackLine, self.topArtistLine, self.topAlbumLine]:
-        # goes through every line of the top 100-allowed lines
-            self.checkIntValid(lineedit, 100)
+        # goes through every line of the top 250-allowed lines
+            self.checkIntValid(lineedit, 250)
             # runs the function to check + enforce the integer validators
 
-        for lineedit in [self.topYearLine, self.summaryCountLine, self.topMonthCountLine, self.topQuarterCountLine]:
-        # goes through every line of the top 50-allowed lines
-            self.checkIntValid(lineedit, 50)
+        for lineedit in [self.topYearLine, self.summaryCountLine, self.topMonthCountLine, self.topQuarterCountLine, self.useCustomPeriodLine]:
+        # goes through every line of the top 100-allowed lines
+            self.checkIntValid(lineedit, 100)
             # runs the function to check + enforce the integer validators
 
         individualMonths = bool(self.topMonthTypeDrop.currentText() == "Individual")
@@ -976,7 +2278,7 @@ class starterWindow(QWidget):
         topTimeFormat = self.topTimeFormatDrop.currentText()
         topSelectionType = self.topSelectionDrop.currentText()
         useFullPeriod = self.useFullPeriodDrop.currentText()
-        # grabs the dropdown texts (middle/right)
+        # grabs the dropdown texts
 
         topTrackCount = int(self.topTrackLine.text())
         topArtistCount = int(self.topArtistLine.text())
@@ -985,7 +2287,8 @@ class starterWindow(QWidget):
         topMonthCount = int(self.topMonthCountLine.text())
         topQuarterCount = int(self.topQuarterCountLine.text())
         topYearCount = int(self.topYearLine.text())
-        # grabs all the qlineedits (middle/right)
+        useCustomPeriod = int(self.useCustomPeriodLine.text())
+        # grabs all the qlineedits
 
         for dateF, longFormat in self.naTimeFormatOptDict.items():
         # goes through the dictionary of options (dateFormat: long format)
@@ -994,12 +2297,19 @@ class starterWindow(QWidget):
                 dateFormat = dateF
                 # sets the global variable to match the key (short name)
 
+        spotifyFile = self.fileSelectDrop.currentText()
+        # grabs the currently selected file, saves as the used file
+
         yearORD = self.yearOverrideDrop.currentText()
         # grabs the current text of the year override 
-        if yearORD != "Default":
-        # anything but the default is selected
+        if yearORD != "-":
+        # anything but the non-option is selected
             topYearOR = int(self.yearOverrideDrop.currentText())
             # grabs the year string, turns to integer
+
+        dateStartOR = self.dateStartCalendarWidget.selectedDate().toPyDate() if self.dateStartCalendarButton.text() != "" else None
+        dateEndOR = self.dateEndCalendarWidget.selectedDate().toPyDate() if self.dateEndCalendarButton.text() != "" else None
+        # grabs the data inclusion dates if they've been set, None if not
 
         shaConfig = {
             "platform": cfgPlatform,
@@ -1022,29 +2332,95 @@ class starterWindow(QWidget):
             "runCharter": runCharter,
             "dsiExport": dsiExport,
             "fullDates": useFullPeriod,
+            "fullDateP": useCustomPeriod,
+            "spotifyFile": spotifyFile,
             "dataYears": yearsAvailable,
             "dateFormat": dateFormat
         }
         # forms the configuration based on the user-configured options
 
-        with open(shaConfigPath, "w", encoding="utf-8") as shaCfg:
+        if write:
+        # if the write boolean is set (not just updating globals)
+            with open(shaConfigPath, "w", encoding="utf-8") as shaCfg:
+            # opens the SHA config
+                json.dump(shaConfig, shaCfg, indent=3)
+                # dumps the config to file
+
+            self.colorConfigWrite()
+            # calls the color config write, too, to save all values
+
+            self.labelSwap.emit("Saved configuration!")
+            # user inform
+
+### Color Config Read ###
+
+    def colorConfigRead(self):
+        """Function that reads the color configuration file"""
+
+        if os.path.isfile(shaColorConfigPath):
+        # if the color file exists
+            try:
+            # try, may kaboom
+                with open(shaColorConfigPath, "r", encoding="utf-8") as scc:
+                # opens the file
+                    self.customColorDict = json.load(scc)
+                    # pushes the file contents to variable
+            except:
+            # kaboom
+                pass
+                # does nothing
+
+        if not self.customColorDict:
+        # if the dictionary hasn't been (re-)defined yet
+            self.customColorDict = {
+                "Window": self.colorDict["Window"],
+                "WindowText": self.colorDict["WindowText"],
+                "Base": self.colorDict["Base"],
+                "Text": self.colorDict["Text"],
+                "Accent": self.colorDict["Accent"],
+                "Highlight": self.colorDict["Highlight"],
+                "ButtonText": self.colorDict["ButtonText"],
+                "ChartBar": "#1db954",
+                "ChartText": "#ffffff",
+                "ChartLines": "#ffffff",
+                "ChartGrids": "#555555",
+                "ChartFace": "#1e1e1e",
+                "ChartTrue": "#1db954",
+                "ChartFalse": "#e23e3e",
+                "BarSize": 0.35,
+                "ChartFont": 14
+            }
+            # forms a custom color dictionary with the default values
+
+        self.colorDict = self.customColorDict
+        # sets the overarching color dictionary to be the loaded one
+
+        self.shaConfigPlace()
+        # runs the config placer to set the UI's values accordingly
+
+### Color Config Write ###
+
+    def colorConfigWrite(self):
+        """Function to write the color configuration to file"""
+
+        with open(shaColorConfigPath, "w", encoding="utf-8") as scCfg:
         # opens the SHA config
-            json.dump(shaConfig, shaCfg, indent=3)
+            json.dump(self.colorDict, scCfg, indent=3)
             # dumps the config to file
 
 ### Check Integer Validators ###
 
-    def checkIntValid(self, lineEdit: QLineEdit, cap:int):
+    def checkIntValid(self, lineEdit: QLineEdit, cap: int):
         """Function to enforce integer validator rules"""
 
         try:
-        # tries (the line could be empty)
-            lineText = int(lineEdit.text())
-            # gets the text of the given QLineEdit line, converts to int
+        # tries (the line could be empty or int conversion could fail)
+            lineText = int(lineEdit.text()) if lineEdit.text().strip() else int(cap / 2)
+            # gets the text of the given QLineEdit line, converts to int (defaults to half of max if there's no text)
         except:
         # if there's an error
-            lineText = 0
-            # uses 0 instead (doesn't generate)
+            lineText = int(cap / 2)
+            # uses half instead
 
         lineText = max(0, min(lineText, cap))
         # ensures the line ends up with *a* valid number, doesn't let it exceed cap
@@ -1053,7 +2429,7 @@ class starterWindow(QWidget):
 
 ### Disable Other Options ###
 
-    def disableOptions(self, preset:str):
+    def disableOptions(self, preset: str):
         """Function to disable all non-bottom config option checkboxes"""
 
         checkboxStatus = True
@@ -1069,6 +2445,8 @@ class starterWindow(QWidget):
                 self.summaryCheck.setEnabled(False)
                 self.chartOnlyCheck.setChecked(False)
                 self.chartOnlyCheck.setEnabled(False)
+                self.charterCheck.setChecked(False)
+                self.charterCheck.setEnabled(False)
                 # disables the other buttons
                 self.labelSwap.emit("DSI Export enabled!\nData formatting options disabled (using DSI preset)")
                 # user inform
@@ -1079,7 +2457,9 @@ class starterWindow(QWidget):
                     self.summaryCheck.setEnabled(True)
                     self.chartOnlyCheck.setEnabled(True)
                     # release
-                self.labelSwap.emit("DSI Export disabled!")
+                self.charterCheck.setEnabled(True)
+                # re-enables the charter option
+                self.labelSwap.emit("DSI Export disabled!\nData formatting options re-enabled")
                 # user inform
 
         elif preset == "Summary":
@@ -1104,7 +2484,7 @@ class starterWindow(QWidget):
                     self.summaryCheck.setEnabled(True)
                     self.chartOnlyCheck.setEnabled(True)
                     # release
-                self.labelSwap.emit("Summary-only mode disabled!")
+                self.labelSwap.emit("Summary-only mode disabled!\nData formatting options re-enabled")
                 # user inform
 
         elif preset == "Chart":
@@ -1145,11 +2525,66 @@ class starterWindow(QWidget):
         QApplication.processEvents()
         # forces the window to redraw (sets the checkboxes accordingly)
 
+### Enable Custom Period Line ###
+
+    def toggleCustomPeriod(self):
+        """Function to enable/disable the custom period edit line based on the dropdown selection"""
+
+        if self.useFullPeriodDrop.currentText() == "Threshold":
+        # if the dropdown is set to Threshold
+            self.useCustomPeriodLine.setEnabled(True)
+            # enables the edit line
+        else:
+        # not set to Threshold (Complete/Latest)
+            self.useCustomPeriodLine.setEnabled(False)
+            # disables the edit line
+
+### Color Picker ###
+
+    def colorPick(self, element: str, previousColor: str):
+        """Function to run the color picker window"""
+
+        colorDialog = QColorDialog(QColor(f"{previousColor}"))
+        # creates a color dialog window to pick a color (passes the previous color)
+
+        if colorDialog.exec() == QDialog.DialogCode.Accepted:
+        # runs the window, checks for 'result' (how the window was closed)
+            pickedColor = colorDialog.selectedColor().name()
+            # grabs the color (hex code), if user pressed ok
+        else:
+        # if user pressed anything but ok (cancel, closed window)
+            return
+            # stops
+
+        qLine = self.colorElementMap[element]["line"]
+        # grabs the QEditLine from the map
+        qButton = self.colorElementMap[element]["picker"]
+        # grabs the QPushButton from the map
+
+        qLine.setText(pickedColor)
+        # updates the text field to the color name (eg. ffee33)
+        qButton.setStyleSheet(f"background-color: {pickedColor};")
+        # updates the button to match the color
+
+        self.uiColorFunction(element, pickedColor)
+        # calls the UI coloring function to update the given element with the new color
+
 ### Start SHA Processing ###
 
     def startSHAprocess(self):
         """Function to transition from config -> SHA work"""
 
+        if self.fileSelectDrop.currentText() == "":
+        # if the selection for the streaming history file is blank
+            self.missingHistoryFile()
+            # calls the missing history file prompt function
+            self.labelSwap.emit("Can't start analysing with no file!")
+            # user inform
+            return
+            # stops
+
+        self.shaConfigWrite(False)
+        # runs the config writer to grab the most recent config options
         self.labelSwap.emit("Starting SHA...")
         # user inform
         startStage = 0
@@ -1182,14 +2617,35 @@ class starterWindow(QWidget):
             # starts at Stage One (default start)
         if startStage != 0:
         # if the startStage has been set (not 0 anymore)
-            self.shaConfigWrite()
+            self.shaConfigWrite(True)
             # calls the global re-assigner/config-writer
-            stageStarter(startStage)
+            spotifyZipPath = Path(os.path.join(configFolderPath, self.fileSelectDrop.currentText()))
+            # forms a Path to the currently selected streaming history zip
+            self.progressWinUpdate()
+            # calls the progress window updater to give it new values
+            self.startThreadedProcess(startStage, spotifyZipPath)
             # runs the starter with the given stage
+            self.hide()
+            # hides main window
+            self.progressWindow.show()
+            # re-enables the progress window
+
+### Threaded Processing ###
+
+    def startThreadedProcess(self, stage: int, spotifyZip: Path):
+        """Function to (re-)start the processing in a thread"""
+        if hasattr(self, "processThread"):
+        # if the process thread already exists
+            self.processThread = None
+            # deletes the reference
+        self.processThread = threading.Thread(target = stageStarter, args = (stage, spotifyZip), daemon = True)
+        # (re-)creates a thread for the actual processing to sit in, so as to not disturb the main UI thread
+        self.processThread.start()
+        # starts the thread
 
 ### Charter Starter ###
 
-    def startCharterWindow(self, excelDict: dict, additional:dict):
+    def startCharterWindow(self, excelDict: dict, additional: dict):
         """Function to start the charter window class and pass the parameters from Stage 5"""
         if hasattr(self, "chartWindow"):
         # if the chart window already exists (re-running)
@@ -1197,8 +2653,49 @@ class starterWindow(QWidget):
             # closes the window
             self.chartWindow = None
             # deletes the reference
-        self.chartWindow = ChartWindow(excelDict, additional)
+        self.chartWindow = ChartWindow(excelDict, additional, self.colorDict)
         # instantiates the chart window with the dataframes/dict
+
+### Progress Starter ###
+
+    def startProgressWindow(self):
+        """Function to start the progress window class and pass the dictionary of customised colors"""
+        self.progressWindow = ProgressWindow(self.colorDict)
+        # instantiates the progress widnow with the length of tasks to perform + color dictionary
+        self.progressWindow.hide()
+        # ensures it's hidden right away
+
+### Progress Updater ###
+
+    def progressWinUpdate(self):
+        """Function to update the progress window's task length"""
+        if self.chartOnlyCheck.isChecked():
+        # chart only is only one stage
+            taskLength = 1
+            # 1 task
+        elif self.summaryCheck.isChecked():
+        # summary is only one stage
+            taskLength = 1
+            # 1 task
+            if self.charterCheck.isChecked():
+            # if charter is enabled after
+                taskLength = 2
+                # 2 tasks
+        elif self.dsiExportCheck.isChecked():
+        # dsi is 3 stages min and max
+            taskLength = 3
+            # 3 tasks
+        elif self.charterCheck.isChecked():
+        # charter but no summary check is all 5
+            taskLength = 5
+            # 5 tasks
+        else:
+        # doesn't fit any of the above = 4 (no charter, summary defaults to on)
+            taskLength = 4
+            # 4 tasks
+
+        self.progressWindow.overallSignal.emit(taskLength)
+        # signals the progress window to let it know what the task length it should set to
 
 
 
@@ -1209,7 +2706,7 @@ class starterWindow(QWidget):
 class ChartWindow(QMainWindow):
     """Charter window class"""
 
-    def __init__(self, excel:dict[str, pd.DataFrame], additional:dict[str, dict]):
+    def __init__(self, excel: dict[str, pd.DataFrame], additional: dict[str, dict], visuals: dict[str, str]):
     # startup, requires passed data 
         super().__init__()
         # start
@@ -1238,6 +2735,7 @@ class ChartWindow(QMainWindow):
 
         self.excelSheets = excel
         self.additional = additional
+        self.visualDict = visuals
         # stores the dictionaries in self
 
         self.pages = {}
@@ -1258,14 +2756,18 @@ class ChartWindow(QMainWindow):
         self.mainLayout.setContentsMargins(25,25,25,25)
         # sets spacing rules
 
-        self.setStyleSheet("""
-            QGroupBox {
-                border: 3px solid white;
+        self.setStyleSheet(f"""
+            QGroupBox {{
+                border: 3px solid {self.visualDict["ChartLines"]};
                 border-radius: 8px;
                 margin-top: 8px;
-            }
+            }}
+            QLabel {{
+                color: {self.visualDict["Text"]};
+            }}
         """)
         # modifies the group box stylesheet (used in every page) -> makes the borders thicker, ensures stuff doesn't touch the top
+        # inherits the colors for text and the boxes separately
         
         self.dropdownLayout = QGridLayout()
         self.dropdownLayout.setContentsMargins(20, 0, 0, 0)
@@ -1291,7 +2793,7 @@ class ChartWindow(QMainWindow):
         self.mainLayout.addLayout(self.buttonLayout, 2, 0, 1, 2)
         # adds to main layout
 
-        self.returnButton = QPushButton("Return to SHA")
+        self.returnButton = QPushButton("Return to menu")
         # button to go back to SHA
         self.returnButton.setToolTip("Closes the chart window, re-opens the SHA configuration/starter window")
         # tooltip
@@ -1332,8 +2834,16 @@ class ChartWindow(QMainWindow):
         self.rankingsDropdown.currentTextChanged.connect(self.swapRankingChart)
         # connects the secondary dropdown changing to the ranking chart swapping function
 
-        print(f"{timestamper()} | Drawing charts...\n")
-        # user inform
+        self.s5taskLength = (len(self.excelSheets) + len(self.additional) + 3)
+        # calculates the total number of charts to draw, adds the building process and comparison pages 
+        self.s5taskProgress = 1
+        # counter
+
+        startWin.progressWindow.taskSignal.emit("Building chart window...")
+        # updates the current task
+        startWin.progressWindow.progressSignal.emit(self.s5taskProgress, self.s5taskLength)
+        # updates the current task progression
+
         QTimer.singleShot(50, self.drawOverview)
         # calls the overview creator
 
@@ -1343,6 +2853,8 @@ class ChartWindow(QMainWindow):
         """Function to return to the SHA configuration"""
         startWin.show()
         # re-opens the starter window
+        startWin.labelSwap.emit("Please configure your Spotify Analyser options\nFor any extra information, hover over any text field!")
+        # resets the main window's inform text
         self.close()
         # closes the chart window
 
@@ -1357,6 +2869,9 @@ class ChartWindow(QMainWindow):
 
     def drawOverview(self):
         """Function to create the overview page"""
+
+        startWin.progressWindow.taskSignal.emit("Creating overview pages...")
+        # updates the current task
 
         self.overviewPage = QWidget()
         # a page for the overview screen
@@ -1941,8 +3456,10 @@ class ChartWindow(QMainWindow):
         self.rightSideBottomLayout.addWidget(self.monthAvgPPXLabel)
         # adds each widget to the layout
 
-        print(f"{timestamper()} | Overview page created!\n")
-        # user inform
+        self.s5taskProgress += 1
+        # adds 1 to the progress
+        startWin.progressWindow.progressSignal.emit(self.s5taskProgress, self.s5taskLength)
+        # updates the current task progression
 
         QTimer.singleShot(50, self.drawComparisons)
         # calls the comparison drawing function
@@ -1951,6 +3468,9 @@ class ChartWindow(QMainWindow):
 
     def drawComparisons(self):
         """Function to draw the comparison page"""
+
+        startWin.progressWindow.taskSignal.emit("Comparing numbers...")
+        # updates the current task
 
         self.comYearDict = self.additional["Compare Yearly"]
         # gets the yearly comparison dictionary
@@ -2227,14 +3747,11 @@ class ChartWindow(QMainWindow):
                 self.rightSideComBotLayout.addWidget(self.comMonthPlayLabel)
                 self.rightSideComBotLayout.addWidget(self.comMonthTimeLabel)
                 # adds all to layout
-
-            print(f"{timestamper()} | Comparison page created!\n")
-            # user inform
         
-        else:
-        # none of the booleans are True
-            print(f"{timestamper()} | No valid data to compare, skipped comparison page creation!\n")
-            # user inform
+        self.s5taskProgress += 1
+        # adds 1 to the progress
+        startWin.progressWindow.progressSignal.emit(self.s5taskProgress, self.s5taskLength)
+        # updates the current task progression
 
         QTimer.singleShot(50, self.drawCharts)
         # moves to next stage
@@ -2244,8 +3761,15 @@ class ChartWindow(QMainWindow):
     def drawCharts(self):
         """Function to draw the relevant charts"""
 
+        startWin.progressWindow.taskSignal.emit("Drawing summary charts...")
+        # updates the current task
+
         for name, dictionary in self.additional.items():
         # goes through every nested dictionary
+            self.s5taskProgress += 1
+            # adds 1 to the progress
+            startWin.progressWindow.progressSignal.emit(self.s5taskProgress, self.s5taskLength)
+            # updates the current task progression
             if name in ("Total", "Yearly", "Quarterly", "Monthly") or name.startswith("Compare"):
             # if the dictionary entry is for any time-based dictionary (they have a different logic or don't get used, just sit in the same storage)
                 continue
@@ -2254,9 +3778,6 @@ class ChartWindow(QMainWindow):
             # if that dictionary has data
                 self.drawAdditionals(name, dictionary)
                 # runs the additional chart drawer to draw that chart
-
-        print(f"{timestamper()} | Drew data charts!\n")
-        # user inform
 
         self.drawRankingCharts()
         # calls the next step (summary/ranking charts)
@@ -2299,37 +3820,51 @@ class ChartWindow(QMainWindow):
     def drawBarChart(self, chartName:str, labels:list[str], values:list[str | int | float]):
         """Function to draw a bar chart"""
 
-        chartFigure = Figure(figsize=(10, 6), facecolor="#1E1E1E")
-        # creates a matplotlib figure
+        rowHeight = self.visualDict["BarSize"]
+        # how many inches the bars should occupy (x inches per bar)
+        barHeight = 0.70
+        # how much of the available space the bars should take (vertically), 0-1, default 0.8 (80% of row)
+        topMargin = 0.75
+        # how many inches the top margin should be
+        botMargin = 0.75
+        # how many inches the bottom margin should be
+
+        axesHeight = max(1.0, len(values) * rowHeight)
+        # calculates the height of the actual chart by multiplying the number of values by the height each value should be (inches)
+        chartHeight = (axesHeight + topMargin + botMargin)
+        # adds up all the inch sizes to give a dynamic size for the chart height
+
+        chartFigure = Figure(figsize=(10, chartHeight), facecolor=self.visualDict["ChartFace"])
+        # creates a matplotlib figure with colored background, sets the height dynamically
         canvas = FigureCanvasQTAgg(chartFigure)
         # makes a canvas for figure to sit in
 
-        ax = chartFigure.add_axes([0.09, 0.13, 0.85, 0.80], facecolor="#1E1E1E")
+        ax = chartFigure.add_axes([0.09, 0.13, 0.85, 0.80], facecolor=self.visualDict["ChartFace"])
         # configures the chart axes (left, bottom, width, height)
 
-        bars = ax.bar(labels, values, color="#1DB954")
+        bars = ax.bar(labels, values, color=self.visualDict["ChartBar"])
         # makes a bar chart with the passed labels + values
-        ax.set_title(chartName, color="white", pad=12)
+        ax.set_title(chartName, color=self.visualDict["ChartText"], pad=12)
         # adds a title (the name of the chart)
 
-        ax.tick_params(axis="x", colors="white", labelrotation=22.5)
-        ax.tick_params(axis="y", colors="white")
-        # makes tick labels/ticks white, slants x-axis labels
+        ax.tick_params(axis="x", colors=self.visualDict["ChartText"], labelrotation=22.5)
+        ax.tick_params(axis="y", colors=self.visualDict["ChartText"])
+        # makes tick labels/ticks colored, slants x-axis labels
 
         ax.yaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
         # formats the y-axis numbers with thousands-splitters
 
         for bar, value in zip(bars, values):
         # goes through every bar (label) in the chart + every value
-            ax.text((bar.get_x() + bar.get_width() / 2), (bar.get_height() + 0.1), f"{value:,.0f}", ha="center", va="bottom", color="white")
+            ax.text((bar.get_x() + bar.get_width() / 2), (bar.get_height() + 0.1), f"{value:,.0f}", ha="center", va="bottom", color=self.visualDict["ChartText"])
             # sets the position of the labels above the bars, sets the value to match the bar's value
 
         for spine in ax.spines.values():
         # goes through every border (spine)
-            spine.set_color("white")
-            # makes it white
+            spine.set_color(self.visualDict["ChartGrids"])
+            # colors
 
-        ax.grid(axis="y", color="#555555", linestyle="-", linewidth=0.5, alpha=0.5)
+        ax.grid(axis="y", color=self.visualDict["ChartGrids"], linestyle="-", linewidth=0.5, alpha=0.5)
         # sets the grid rules (horizontal grid)
         ax.set_axisbelow(True)
         # moves the grid *behind* the bars (visual clutter reduction)
@@ -2342,12 +3877,12 @@ class ChartWindow(QMainWindow):
     def drawPieChart(self, chartName:str, labels:list[bool | str], values:list[int | float]):
         """Function to draw a pie chart"""
 
-        chartFigure = Figure(figsize=(10, 6), facecolor="#1E1E1E")
+        chartFigure = Figure(figsize=(10, 6), facecolor=self.visualDict["ChartFace"])
         # creates a matplotlib figure with dark background
         canvas = FigureCanvasQTAgg(chartFigure)
         # makes a canvas for figure to sit in
 
-        ax = chartFigure.add_axes([0.09, 0.13, 0.85, 0.80], facecolor="#1E1E1E")
+        ax = chartFigure.add_axes([0.09, 0.13, 0.85, 0.80], facecolor=self.visualDict["ChartFace"])
         # configures the chart axes (left, bottom, width, height)
 
         pieColors = []
@@ -2357,18 +3892,18 @@ class ChartWindow(QMainWindow):
         # goes through the passed labels
             if label is True or label == "True":
             # if the label is True (or "True" in string form)
-                pieColors.append("#1DB954")
+                pieColors.append(self.visualDict["ChartTrue"])
                 # adds a green color to elements
             else:
             # not True/true string -> False
-                pieColors.append("#E63946")
+                pieColors.append(self.visualDict["ChartFalse"])
                 # adds red
 
         ax.pie(values, labels=labels, colors=pieColors[:len(values)], autopct=lambda percentage: f"{percentage * sum(values) / 100:,.0f}",
-                textprops={"color": "white"}, wedgeprops={"edgecolor": "#424242", "linewidth": 2})
+                textprops={"color": self.visualDict["ChartText"]}, wedgeprops={"edgecolor": self.visualDict["ChartGrids"], "linewidth": 2})
         # makes the pie chart with colored sections and white text, displays the exact value of the slice 
 
-        ax.set_title(chartName, color="white", pad=12)
+        ax.set_title(chartName, color=self.visualDict["ChartText"], pad=12)
         # adds a title (the name of the chart)
 
         self.addChart(chartName, canvas, False)
@@ -2415,7 +3950,7 @@ class ChartWindow(QMainWindow):
             hoverTextList.append(rowData)
             # adds that row's data to the list of hover texts
 
-        rowHeight = 0.35
+        rowHeight = self.visualDict["BarSize"]
         # how many inches the bars should occupy (x inches per bar)
         barHeight = 0.70
         # how much of the available space the bars should take (vertically), 0-1, default 0.8 (80% of row)
@@ -2429,8 +3964,8 @@ class ChartWindow(QMainWindow):
         chartHeight = (axesHeight + topMargin + botMargin)
         # adds up all the inch sizes to give a dynamic size for the chart height
 
-        chartFigure = Figure(figsize=(10, chartHeight), facecolor="#1E1E1E")
-        # creates a matplotlib figure with dark background, sets the height dynamically
+        chartFigure = Figure(figsize=(10, chartHeight), facecolor=self.visualDict["ChartFace"])
+        # creates a matplotlib figure with colored background, sets the height dynamically
         canvas = FigureCanvasQTAgg(chartFigure)
         # makes a canvas for figure to sit in
 
@@ -2484,15 +4019,15 @@ class ChartWindow(QMainWindow):
             xAxisMin = max(0, (minValue * 0.90))
             # stops the minimum going under 0
 
-        ax = chartFigure.add_axes([0.10, (botMargin / chartHeight), 0.85, (axesHeight / chartHeight)], facecolor="#1E1E1E")
+        ax = chartFigure.add_axes([0.10, (botMargin / chartHeight), 0.85, (axesHeight / chartHeight)], facecolor=self.visualDict["ChartFace"])
         # configures the chart axis positions (left, bottom, width, height)
         ax.set_xlim(left=xAxisMin, right=maxValue)
         # sets the x-axis limits (moves left closer, generally speaking, and right further)
 
         barPositions = range(len(values))
         # gets the total number of values, gets a range to pass as bar positions
-        bars = ax.barh(barPositions, values, color="#1DB954", height=barHeight)
-        # makes a bar chart with the number of values + passed values (colors with Spotify green)
+        bars = ax.barh(barPositions, values, color=self.visualDict["ChartBar"], height=barHeight)
+        # makes a bar chart with the number of values + passed value
         ax.set_ylim((len(values) - 0.5), -0.5)
         # sets the y-axis limits
 
@@ -2515,14 +4050,14 @@ class ChartWindow(QMainWindow):
         ax.set_yticklabels(chartLabels)
         # sets the labels from the list of truncated labels
 
-        chartFigure.text(0.5, (1 - (topMargin * 0.45 / chartHeight)), chartName, color="white", ha="center", va="center")
+        chartFigure.text(0.5, (1 - (topMargin * 0.45 / chartHeight)), chartName, color=self.visualDict["ChartText"], ha="center", va="center")
         # adds a 'title' (avoids actual .set_title, to set the coordinates, given the chart expands vertically)
 
-        ax.tick_params(axis="x", colors="white", labelrotation=22.5)
-        ax.tick_params(axis="y", colors="white")
+        ax.tick_params(axis="x", colors=self.visualDict["ChartText"], labelrotation=22.5)
+        ax.tick_params(axis="y", colors=self.visualDict["ChartText"])
         # makes tick labels/ticks white, slants x-axis labels
 
-        ax.grid(axis="x", color="#555555", linestyle="-", linewidth=0.5, alpha=0.5)
+        ax.grid(axis="x", color=self.visualDict["ChartGrids"], linestyle="-", linewidth=0.5, alpha=0.5)
         # sets the grid rules (vertical grid)
         ax.set_axisbelow(True)
         # moves the grid *behind* the bars (visual clutter reduction)
@@ -2532,12 +4067,12 @@ class ChartWindow(QMainWindow):
 
         for bar, value in zip(bars, values):
         # goes through every bar (label) in the chart + every value
-            ax.text((bar.get_width()), (bar.get_y() + bar.get_height() / 2), valueFormat.format(value), transform=(ax.transData + labelGap), ha="left", va="center", color="white")
+            ax.text((bar.get_width()), (bar.get_y() + bar.get_height() / 2), valueFormat.format(value), transform=(ax.transData + labelGap), ha="left", va="center", color=self.visualDict["ChartText"])
             # sets the position of the labels above the bars, sets the value to match the bar's value
 
         for spine in ax.spines.values():
         # goes through every border (spine)
-            spine.set_color("white")
+            spine.set_color(self.visualDict["ChartGrids"])
             # makes it white
 
         canvasHeight = int(chartHeight * chartFigure.dpi)
@@ -2653,6 +4188,9 @@ class ChartWindow(QMainWindow):
     def drawRankingCharts(self):
         """Function to draw the relevant ranking charts"""
 
+        startWin.progressWindow.taskSignal.emit("Placing numbers into ranks...")
+        # updates the current task
+
         self.rankingsPage = QWidget()
         # makes a page (widget) for the rankings view
         self.pageStack.addWidget(self.rankingsPage)
@@ -2670,6 +4208,10 @@ class ChartWindow(QMainWindow):
 
         for sheetName, dataframe in self.excelSheets.items():
         # goes through every sheet + dataframe in the excelSheet dictionary {sheet : df}
+            self.s5taskProgress += 1
+            # adds 1 to the progress
+            startWin.progressWindow.progressSignal.emit(self.s5taskProgress, self.s5taskLength)
+            # updates the current task progression
             if sheetName not in ("Total Summary", "Yearly Summary", "Monthly Summary", "Quarterly Summary"):
             # these sheets work differently
                 if not dataframe.empty:
@@ -2697,10 +4239,6 @@ class ChartWindow(QMainWindow):
 
         self.rankingsDropdown.hide()
         # hides the secondary dropdown (since the overview page is the first to open)
-
-        print(f"{timestamper()} | Drew ranking charts!\n")
-        # user inform
-
         self.chartsDone()
         # calls the chart finaliser (sets up the pages + dropdown, shows window)
 
@@ -2828,7 +4366,7 @@ class ChartWindow(QMainWindow):
 ### Charts Done ###
 
     def chartsDone(self):
-        """Function to complete the chart build stage and display the """
+        """Function to finalise the chart page creation -> transition to end"""
 
         self.activeCharts = []
         # a list of active charts
@@ -2849,11 +4387,223 @@ class ChartWindow(QMainWindow):
         self.chartDropdown.addItems(self.activeCharts)
         # adds all the actual chart names, too
 
-        print(f"{timestamper()} | Stage 5 complete!\n")
-        # final print
-
-        self.show()
+        QTimer.singleShot(750, startWin.progressWindow.hide)
+        # hides the progress window
+        QTimer.singleShot(500, self.show)
         # once all the charts are drawn, shows the window 
+
+
+
+
+
+### Progress Window ###
+
+class ProgressWindow(QMainWindow):
+    """Progress display window class"""
+
+    progressSignal = pyqtSignal(int, int)
+    """A PyQt signal to indicate current progress (percentage) in task (int, int)"""
+    taskSignal = pyqtSignal(str)
+    """A PyQt signal to update the task label (str)"""
+    currentSignal = pyqtSignal(int)
+    """A PyQt signal to update the current task progress (of overall) (int)"""
+    overallSignal = pyqtSignal(int)
+    """A PyQt signal to indicate overall progress (int)"""
+    logSignal = pyqtSignal(str)
+    """A PyQt signal to enter a message to the deque (str)"""
+
+    def __init__(self, colorDict: dict[str, str]):
+    # init 1
+        super().__init__()
+        # init 2
+
+    ### Init / Basic ###
+
+        self.mainIcon = iconPath
+        # the program's main icon
+        self.programName = f"Spotify History Analyser"
+        # stores the program name
+
+        self.windowSizeX = 400
+        self.windowSizeY = 250
+        # stores the window sizes
+
+    ### Basic Window Setup ###
+
+        self.setWindowTitle(self.programName)
+        # the window title
+        self.setWindowIcon(QIcon(self.mainIcon))
+        # the window icon
+        self.setFixedSize(QSize(self.windowSizeX, self.windowSizeY))
+        # the window size
+
+        self.mainWidget = QWidget()
+        # the main widget to use as the base
+        self.mainLayout = QVBoxLayout(self.mainWidget)
+        # main layout
+
+        # self.nestedLayout = QVBoxLayout()
+        # nested layout
+
+        self.setCentralWidget(self.mainWidget)
+        # makes the central widget the actual central widget
+
+    ### Progress Elements ###
+
+        self.colorDict = colorDict
+        # grabs the parameter dictionary of colors
+
+        self.progressTaskLabel = QLabel("Starting processing...")
+        # label to display current task
+        self.progressTaskLabel.setStyleSheet(f"""
+            QLabel {{
+                font-size: 17px;
+                font-style: italic;
+                font-weight: bold;
+                color: {self.colorDict["WindowText"]};
+            }}
+        """)
+        # styling
+        self.progressTaskLabel.setFixedSize(350, 55)
+        # fixed size
+        self.progressTaskLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # centers the text
+
+        self.progressBar = QProgressBar()
+        # progress bar to display current task's progress
+        self.progressBar.setStyleSheet(f"""
+            QProgressBar {{
+                background-color: {self.colorDict["Base"]};
+                border: 1px solid black;
+                border-radius: 6px;
+                height: 16px;
+            }}
+
+            QProgressBar::chunk {{
+                background-color: {self.colorDict["Highlight"]};
+                border: 1px solid black;
+                border-radius: 6px;
+            }}
+        """)
+        # styling
+        self.progressBar.setTextVisible(False)
+        # no text
+        self.progressBar.setFixedSize(350, 25)
+        # fixed size
+        self.progressBar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # centers the bar
+
+        self.progressOverallLabel = QLabel("0 / 5")
+        # label to display overall progress
+        self.progressOverallLabel.setFixedSize(350, 35)
+        # fixed size
+        self.progressOverallLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # centers the text
+
+        self.logDeque = deque(maxlen = 50)
+        # a deque to display console-like text
+        # self.logLabel = QLabel("")
+        # a label to display the 'console'
+        # self.logLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # centers the text
+
+        # self.cancelButton = QPushButton("Cancel")
+        # button to cancel task
+        # self.cancelButton.setFixedSize(125, 75)
+        # fixed size
+
+        # self.mainLayout.addLayout(self.nestedLayout)
+        # self.mainLayout.addWidget(self.logLabel)
+        # adds the nested layout to the left, 'console' to the right
+
+        self.mainLayout.addWidget(self.progressTaskLabel, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.mainLayout.addWidget(self.progressBar, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.mainLayout.addWidget(self.progressOverallLabel, alignment=Qt.AlignmentFlag.AlignCenter)
+        # adds labels and bar to layout
+
+    ### Variables ###
+
+        self.taskLength = 5
+        # the overall task length
+
+    ### Connections ###
+
+        self.progressSignal.connect(self.updateProgress)
+        # progress signal -> progress update function
+        self.logSignal.connect(self.updateLogger, Qt.ConnectionType.QueuedConnection)
+        # log signal -> logger update function
+        self.taskSignal.connect(lambda t: self.progressTaskLabel.setText(t), Qt.ConnectionType.QueuedConnection)
+        # sets the text from the per-task signal to the task label
+        self.currentSignal.connect(lambda c: self.progressOverallLabel.setText(f"{min(c, self.taskLength)} / {self.taskLength}"), Qt.ConnectionType.QueuedConnection)
+        # sets the text from the overall signal to the progress label
+        self.overallSignal.connect(lambda o: setattr(self, "taskLength", o), Qt.ConnectionType.QueuedConnection)
+        # sets the overall task length to the signal's sent value
+
+### Progress Update ###
+
+    def updateProgress(self, current: int, total: int):
+        """Function to update the progress bar with new values"""
+        self.progressBar.setMaximum(total)
+        # sets the total the progress bar can be (per-task)
+        self.progressBar.setValue(current)
+        # sets the current value
+
+### Update Log ###
+
+    def updateLogger(self, message: str):
+        """Function to update the logging console with a new message"""
+        self.logDeque.append(message)
+        # adds the message to the deque
+        fullString = ("\n".join(self.logDeque))
+        # joins the lines together by newlines
+        # self.logLabel.setText(f"{fullString}")
+        # sets the text to match
+
+### Cancel ###
+
+    def backToSHA(self):
+        """Function to return to the SHA configuration"""
+        startWin.show()
+        # re-opens the starter window
+        startWin.labelSwap.emit("Please configure your Spotify Analyser options\nFor any extra information, hover over any text field!")
+        # resets the main window's inform text
+        self.close()
+        # closes the chart window
+
+
+
+
+
+### Rich QPushButton Class ###
+
+class RichPushButton(QPushButton):
+    """Class to support checking buttons being pressed with either mouse button for different actions"""
+    def __init__(self, text: str, func: Callable[[str], None], parent = None):
+    # init
+        super().__init__(text, parent)
+        # init 2
+        self.parentFunction = func
+        # stores a reference to the parent's function to be called with
+
+    def mousePressEvent(self, event: QMouseEvent):
+        """The event catcher, checks what button was pressed"""
+        if event.button() == Qt.MouseButton.LeftButton:
+        # if the button responsible for the event is the left button (left-click)
+            self.parentFunction(self, "Left")
+            # calls the passed parent function with self + left argument
+
+        elif event.button() == Qt.MouseButton.RightButton:
+        # if the button responsible for the event is the right button (right-click)
+            self.parentFunction(self, "Right")
+            # calls the passed parent function with self + right argument
+
+        elif event.button() == Qt.MouseButton.MiddleButton:
+        # if the button responsible for the event is the middle button (MMB)
+            self.parentFunction(self, "Middle")
+            # calls the passed parent function with self + middle argument
+
+        super().mousePressEvent(event)
+        # acts on the event
 
 
 
@@ -2861,7 +4611,7 @@ class ChartWindow(QMainWindow):
 
 ### Stage 1: Raw JSON Processor ###
 
-def StageOne(zipPath: str):
+def StageOne(zipPath: Path):
     """Stage 1: Zip file of .jsons -> one list"""
     global stageOneOutput
     # global -> local
@@ -2869,8 +4619,17 @@ def StageOne(zipPath: str):
     stageOneOutput = []
     # clears the list (prevents accumulated data)
 
+    if not os.path.isfile(zipPath):
+    # if the path doesn't exist
+        startWin.show()
+        # displays the main window
+        startWin.missingHistoryFile()
+        # calls the missing history file function to display a prompt
+        return
+        # stops the function
+
     with zipfile.ZipFile(zipPath, "r") as dataFiles:
-        # opens the zip file via formed path
+    # opens the zip file via formed path
 
         dataFileList = dataFiles.namelist()
         # grabs every file inside the .zip (includes some garbage)
@@ -2879,8 +4638,12 @@ def StageOne(zipPath: str):
         jsonNames.sort()
         # somewhat sorts the files
 
-        print(f"\n{timestamper()} | Starting Stage 1: JSON processing\n")
-        # user inform
+        s1taskLength = len(jsonNames)
+        # grabs the length of the list of json files
+        startWin.progressWindow.taskSignal.emit("Reading JSON files, collecting data...")
+        # updates the current task
+        startWin.progressWindow.currentSignal.emit(1)
+        # updates the overall task progression
 
         if dsiExport:
         # if the config option for DSI is on, uses a pre-set list
@@ -2923,12 +4686,8 @@ def StageOne(zipPath: str):
                 removeableFields.append("offline")
             # adds all the unwanted optional fields to the list of removeable fields
 
-        jsonLength = len(jsonNames)
-        # stores the number of .json files
-        printAt = 25
-        # sets a checkpoint to print at (percentage)
         progress = 0
-        # progress counter
+        # counter
 
         for jsonFile in jsonNames:
             # goes through json files one by one
@@ -2948,17 +4707,8 @@ def StageOne(zipPath: str):
 
             progress += 1
             # adds 1 to counter every time a file is read
-            percent = int((progress / jsonLength) * 100)
-            # calculates the percentage of progress
-            if percent >= printAt:
-            # if the percent passes the next 25% print checkpoint
-                print(f"{timestamper()} | Progress at: {printAt}%")
-                # sends percentage progress to help visualise
-                printAt += 25
-                # adds 25 to the print requirement (eg. 25% -> 50% till next print)
-
-        print(f"\n{timestamper()} | Stage 1 complete!\n{timestamper()} | Total Spotify streams: {len(stageOneOutput):,.0f}\n")
-        # finishes work and checks if user wants to continue
+            startWin.progressWindow.progressSignal.emit(progress, s1taskLength)
+            # signals the progress window every time a JSON file is read
 
         StageTwo()
         # runs the next stage
@@ -2977,8 +4727,17 @@ def StageTwo():
     stageTwoOutput = []
     # clears the list (prevents accumulated data)
 
-    print(f"\n{timestamper()} | Starting Stage 2: Data Formatting\n")
-    # user inform
+    startWin.progressWindow.taskSignal.emit("Condensing and reformatting data...")
+    # updates the current task
+    startWin.progressWindow.currentSignal.emit(2)
+    # updates the overall task progression
+
+    s2taskLength = len(stageOneOutput)
+    # grabs the length of the task
+    s2progress = 0
+    # counter
+    s2divider = int(s2taskLength / 250)
+    # gets a divider (this many items must be looped before updating UI), targets 250 total updates for UI (reasonable in ~10-20 seconds)
 
     for stream in stageOneOutput:
     # for every stream in the list of streams from stage 1
@@ -3030,9 +4789,13 @@ def StageTwo():
             "Offline": streamOffline
         })
         # appends the output list with a new dictionary containing the data for this stream
-        
-    print(f"{timestamper()} | Stage 2 complete!\n")
-    # user inform
+
+        s2progress += 1
+        # adds 1 to counter
+        if s2progress % s2divider == 0:
+        # every x streams (total ~250 updates, for a 100k stream user = every 400 streams -> UI update)
+            startWin.progressWindow.progressSignal.emit(s2progress, s2taskLength)
+            # updates the current task progression
 
     StageThree()
     # runs the next stage
@@ -3043,11 +4806,11 @@ def StageTwo():
 
 ### Stage 3: Mathematician ###
 
-def StageThreeHelper(fakeList: Any) -> pd.Series:
-    """Helper function that takes a "list", drops "NaN" (unavailable) values, then turns into a dictionary"""
+def StageThreeHelper(fakeList: pd.Series) -> dict[str, int]:
+    """Helper function that takes a Pandas Series, calculates every value's frequency -> dictionary"""
 
-    return pd.Series(fakeList).dropna().value_counts().to_dict()
-    # takes the passed list of elements, drops NaN/null/empty values, counts them and turns to a dict -> Series
+    return dict(Counter(x for x in fakeList if pd.notna(x)))
+    # counts every value occurance in the passed series, ignores empty values, turns into a dict
     # eg. [Windows 10 Build XYZ, Android XYZ, Samsung XYZ, Windows 10 Build XYZ] -> {Windows 10 Build XYZ: 2, Android XYZ: 1, Samsung XYZ: 1}
 
 
@@ -3057,36 +4820,54 @@ def StageThree():
     global stageThreeData, stageThreeOutput
     # global -> local
 
-    print(f"\n{timestamper()} | Starting Stage 3: Data Grouping\n")
-    # user inform
-
     stageThreeData = pd.DataFrame(stageTwoOutput)
     # treats the list of dictionaries as a single dataframe
 
     if not dsiExport:
     # if DSI exporting isn't true, uses the "main" method of grouping
+        startWin.progressWindow.taskSignal.emit("Grouping and calculating data totals...")
+        # updates the current task
+        startWin.progressWindow.currentSignal.emit(3)
+        # updates the overall task progression
+        startWin.progressWindow.progressSignal.emit(0, 3)
+        # updates the current task progression
+
         stageThreeOutput = stageThreeData.groupby(["Track", "Artist", "Album"]).agg({"Duration": list, "Date": list, "Time": list, "Total Time": "sum", "Start Reason": StageThreeHelper, "End Reason": StageThreeHelper, "Shuffle": StageThreeHelper, "Skipped": StageThreeHelper, "Platform": StageThreeHelper, "URI": StageThreeHelper, "Offline": StageThreeHelper})
         # combines all occurances of a track that has the same name, artist and album into one multi-index - creates a dictionary for most pieces of info, except duration, which it sums up (as milliseconds)
+        startWin.progressWindow.progressSignal.emit(1, 3)
+        # updates the current task progression
+
         stageThreeOutput.insert(0, "Playcount", stageThreeOutput["Date"].str.len())
         # inserts a playcount column that counts the total plays of that track (counts the length of date strings for the track)
+        startWin.progressWindow.progressSignal.emit(2, 3)
+        # updates the current task progression
 
         stageThreeOutput.to_csv(finalCsvPath, index=True)
         # pushes the whole modified dataframe into a CSV file, now with Track, Artist and Album as multi-index 
+        startWin.progressWindow.progressSignal.emit(3, 3)
+        # updates the current task progression
 
-        print(f"{timestamper()} | Stage 3 complete!\n")
-        # user inform
-        
         StageFour(True)
         # runs the next stage
 
     else:
     # if the config setting for DSI exporting is enabled
+        startWin.progressWindow.taskSignal.emit("Grouping and calculating DSI data totals...\nForming DSI summary dictionary...")
+        # updates the current task
+        startWin.progressWindow.currentSignal.emit(3)
+        # updates the overall task progression
+        startWin.progressWindow.progressSignal.emit(0, 3)
+        # updates the current task progression
+
         dsiStageThreeOutput = stageThreeData.groupby("Track").agg({"Artist": "first", "Album": "first", "Duration": list, "Date": list, "Time": list, "Total Time": "sum", "URI": lambda x: list(dict.fromkeys(x.dropna()))})
         # stores the csvData as a groupby of just the track (this is what DSI requires to function)
         stageThreeData.insert(0, "Playcount", 1)
         # inserts a playcount of 1 per column
         dsiStageThreeOutput.insert(0, "Playcount", dsiStageThreeOutput["Date"].str.len())
         # inserts a playcount column (to both dataframes) that counts the total plays of that track (counts the length of date strings for the track)
+
+        startWin.progressWindow.progressSignal.emit(1, 3)
+        # updates the current task progression
 
         csvSeconds = float(dsiStageThreeOutput["Total Time"].sum() / 1000)
         # takes the total seconds from the dataframe's total time (milliseconds)
@@ -3144,6 +4925,9 @@ def StageThree():
         hourlyPlays = (stageThreeData["Time"].str[:2].value_counts().sort_index()).to_dict()
         # gets the Time column from stage 2 (3 start), gets the first 2 letters (eg. *14*:32:41 or *02*:58:01), counts the values and sorts -> dictionary of {"00": somenumber, "01": someothernumber}
 
+        startWin.progressWindow.progressSignal.emit(2, 3)
+        # updates the current task progression
+
         dsiTimes = {
             "totalHours": csvHours,
             "totalMinutes": csvMinutes,
@@ -3173,8 +4957,13 @@ def StageThree():
         dsiStageThreeOutput.to_csv(dsiCsvPath, index=True)
         # pushes the whole modified dataframe into a CSV file, now with URI as index
 
-        print(f"\n{timestamper()} | Stage 3 complete!\n\n{timestamper()} | DSI files exported to:\n{timestamper()} | '{dsiCsvPath}' and '{dsiTotalTimePath}'")
-        # user inform
+        startWin.progressWindow.progressSignal.emit(3, 3)
+        # updates the current task progression
+
+        startWin.show()
+        # re-opens the menu screen
+        QTimer.singleShot(500, startWin.progressWindow.close)
+        # closes the progress window
 
 
 
@@ -3378,15 +5167,15 @@ def StageFourStrftimeHelper(datetime: str) -> str:
     """Function to standardise date strings according to config"""
 
     if dateFormat == "Day":
-    # if the date format is set to day first
+    # if the date format is set to day first (eg. 10 Dec 2026)
         return pd.Timestamp(datetime).strftime(" %d %b %Y").replace(" 0", " ").strip()
         # returns the formatted datetime string
     elif dateFormat == "Month":
-    # if the date format is set to month first
+    # if the date format is set to month first (eg. Dec 10 2026)
         return pd.Timestamp(datetime).strftime("%b %d %Y").replace(" 0", " ").strip()
         # returns the formatted datetime string
     else:
-    # if the date format is set to year first
+    # if the date format is set to year first (eg. 2026 Dec 10)
         return pd.Timestamp(datetime).strftime("%Y %b %d").replace(" 0", " ").strip()
         # returns the formatted datetime string
 
@@ -3398,12 +5187,17 @@ def StageFour(liveData: bool):
     global topTrackCount, topArtistCount, topAlbumCount, topYearCount, topQuarterCount, topMonthCount
     # global -> local
 
+    startWin.progressWindow.taskSignal.emit("Forming neat summaries...")
+    # updates the current task
+    startWin.progressWindow.currentSignal.emit(4)
+    # updates the overall task progression
+    startWin.progressWindow.progressSignal.emit(0, 10)
+    # updates the current task progression
+
     if liveData:
     # live data means "program ran through stages 1-3 prior and has data in variables" vs reading from file
         stageFourInitial = stageThreeOutput.reset_index()
         # grabs the variable data instead
-        print(f"\n{timestamper()} | Starting Stage 4: Summary (via variable)\n")
-        # user inform
     else:
     # starting from this stage
         stageFourInitial = pd.read_csv(finalCsvPath)
@@ -3416,8 +5210,9 @@ def StageFour(liveData: bool):
             # if that column exists in the dataframe's columns
                 stageFourInitial[column] = stageFourInitial[column].apply(lambda x: ast.literal_eval(x) if pd.notna(x) else ({} if column not in ["Date", "Duration", "Time"] else []))
                 # stores it again as a literal evaluation version (removes string markers (quotes)), if there's data (otherwise stores an empty dict or list)
-        print(f"\n{timestamper()} | Starting Stage 4: Summary (via file)\n")
-        # user inform
+
+    startWin.progressWindow.progressSignal.emit(1, 10)
+    # updates the current task progression
 
 ### Time Divisor ###
 
@@ -3490,13 +5285,31 @@ def StageFour(liveData: bool):
     stageFourDateFrame["Duration"] = pd.to_numeric(stageFourDateFrame["Duration"])
     # ensures the dataframe now uses numbers for durations (shouldn't lead to "object" type errors)
 
+    if dateStartOR:
+    # if the start date override has been set (limiting data startpoint)
+        stageFourDateFrame = stageFourDateFrame[(stageFourDateFrame["Date"] >= pd.to_datetime(dateStartOR))]
+        # excludes all time before the set starting point
+    if dateEndOR:
+    # if the end data override has been set (limiting data endpoint)
+        stageFourDateFrame = stageFourDateFrame[(stageFourDateFrame["Date"] <= pd.to_datetime(dateEndOR))]
+        # excludes all time after the set ending point
+
     earliestDate = stageFourDateFrame["Date"].min().strftime("%B %d, %Y").replace(" 0", " ")
     # gets the "lowest" (earliest) date from the megalist of dates
     latestDate = stageFourDateFrame["Date"].max().strftime("%B %d, %Y").replace(" 0", " ")
     # gets the "highest" (latest) date from the megalist of dates
 
-    print(f"{timestamper()} | Streamed dates range from {earliestDate} to {latestDate}")
-    # user inform
+    if dateStartOR or dateEndOR:
+    # if either limiting is enabled
+        startWin.progressWindow.logSignal.emit(f"{timestamper()} | Streams' start point: {earliestDate}, end point: {latestDate}")
+        # uses slightly different formatting for limited streams' user inform
+    else:
+    # neither is on
+        startWin.progressWindow.logSignal.emit(f"{timestamper()} | Streamed dates range from {earliestDate} to {latestDate}")
+        # user inform
+
+    startWin.progressWindow.progressSignal.emit(2, 10)
+    # updates the current task progression
 
 ### Top Tracks ###
 
@@ -3519,8 +5332,8 @@ def StageFour(liveData: bool):
         topTrackList = StageFourListHelper(topTracks, "Track", timeDivisor)
         # calls the helper function to get the list of top tracks
 
-        print(f"{timestamper()} | Done grabbing top {topTrackCount} tracks!\n")
-        # user inform
+    startWin.progressWindow.progressSignal.emit(3, 10)
+    # updates the current task progression
 
 ### Top Artists ###
 
@@ -3542,8 +5355,8 @@ def StageFour(liveData: bool):
         topArtistList = StageFourListHelper(topArtists, "Artist", timeDivisor)
         # calls the helper function to get the list of top artists
 
-        print(f"{timestamper()} | Done grabbing top {topArtistCount} artists!\n")
-        # user inform
+    startWin.progressWindow.progressSignal.emit(4, 10)
+    # updates the current task progression
 
 ### Top Albums ###
 
@@ -3566,8 +5379,8 @@ def StageFour(liveData: bool):
         topAlbumList = StageFourListHelper(topAlbums, "Album", timeDivisor)
         # calls the helper function to get the list of top albums
 
-        print(f"{timestamper()} | Done grabbing top {topAlbumCount} albums!\n")
-        # user inform
+    startWin.progressWindow.progressSignal.emit(5, 10)
+    # updates the current task progression
 
 ### Top Years ###
 
@@ -3582,8 +5395,8 @@ def StageFour(liveData: bool):
             topYearCount = len(topYearList)
             # sets to match (visual QoL only)
 
-        print(f"{timestamper()} | Done grabbing top {topYearCount} years!\n")
-        # user inform
+    startWin.progressWindow.progressSignal.emit(6, 10)
+    # updates the current task progression
 
 ### Top Quarters ###
 
@@ -3646,8 +5459,8 @@ def StageFour(liveData: bool):
                 )
                 # adds the formed string to the list of strings
 
-        print(f"{timestamper()} | Grabbed top {topQuarterCount} quarters!\n")
-        # user inform
+    startWin.progressWindow.progressSignal.emit(7, 10)
+    # updates the current task progression
 
 ### Top Months ###
 
@@ -3712,8 +5525,8 @@ def StageFour(liveData: bool):
                 )
                 # adds the formed string to the list of strings
             
-        print(f"{timestamper()} | Done grabbing top {topMonthCount} months!\n")
-        # user inform
+    startWin.progressWindow.progressSignal.emit(8, 10)
+    # updates the current task progression
 
 ### General Info ###
 
@@ -3762,15 +5575,8 @@ def StageFour(liveData: bool):
     newAlbums = 0
     # grabs the number of new items since last (0, there are no "new" items for total data)
 
-    print(
-        f"{timestamper()} | Total song plays: {totalPlays:,.0f}\n"
-        # total number of song plays (this is different from total streams because of videos and audiobooks/podcasts)
-        f"{timestamper()} | Total time spent listening: {totalTime:,.0f} {topTimeFormat.lower()}\n"
-        # gives the total time in the format dictated by topTimeFormat (eg. hours, seconds, minutes, days)
-        f"{timestamper()} | Average song duration: {int(averageDurationMin)}:{int(averageDurationSec):02d}\n"
-        # gets the average duration from above, reconstructs it as minutes:seconds (seconds are zero-padded (eg. 3:00 vs 3:0))
-    )
-    # user info package
+    startWin.progressWindow.progressSignal.emit(9, 10)
+    # updates the current task progression
 
     totalData = {
         "Start": startStamp.isoformat(),
@@ -3839,7 +5645,7 @@ def StageFour(liveData: bool):
     monthsAvailable: list[pd.Period] = stageFourDateFrame["Date"].dt.to_period("M").unique().tolist()
     # gets the months present in the Date column, grabs unique values, turns into a list, sorts
 
-    if useFullPeriod == "Full":
+    if useFullPeriod == "Complete":
     # if the option to use the full date periods only is enabled
 
         if lastDataDate.date() < latestYearEnd.date():
@@ -3869,7 +5675,7 @@ def StageFour(liveData: bool):
             currentMonth = latestMonth
             # uses the latest month
 
-    elif useFullPeriod == "Current":
+    elif useFullPeriod == "Latest":
     # option is set to current period, regardless of progress in the period
         currentYear = latestYear
         # gets the latest year of data
@@ -3879,7 +5685,7 @@ def StageFour(liveData: bool):
         # gets the latest month of data
 
     else:
-    # option is set to a percentage, need to check the date to get smarter stats
+    # option is set to "Custom", need to check the percentage + date to get smarter stats
         yearProgress = ((lastDataDate - latestYearStart) / (latestYearEnd - latestYearStart))
         # gets the progress of the year (how far along is the data)
         quarterProgress = ((lastDataDate - latestQuarterStart) / (latestQuarterEnd - latestQuarterStart))
@@ -3889,7 +5695,7 @@ def StageFour(liveData: bool):
 
         try:
         # sticks in a try/except check (converting strings to int is always dangerous)
-            threshold = (int(useFullPeriod.rstrip("%")) / 100)
+            threshold = (int(useCustomPeriod.rstrip("%")) / 100)
             # removes the percentage mark, converts to integer -> turns into percentage (/100)
             # options are: 33%, 50%, 66%, 75%, 90%
         except:
@@ -3928,19 +5734,19 @@ def StageFour(liveData: bool):
     # if the top year override is set and it's not None
         currentYear = pd.Period(topYearOR, freq="Y")
         # turns the year integer (eg. 2026) into a period (Jan 1st 2026 - Dec 31st 2026), sets the current year to that
-        print(f"{timestamper()} | Selected year {currentYear.year} via config\n")
+        startWin.progressWindow.logSignal.emit(f"{timestamper()} | Selected year {currentYear.year} via config\n")
         # user inform on overwritten year
 
     if not stageFourDateFrame["Date"].dt.to_period("Y").eq(currentYear).any():
     # double-check after selection, checks if the current year has *some* data in the dataFrame
-        print(f"{timestamper()} | No data found for {currentYear.year}, falling back to {latestYear.year}!\n")
+        startWin.progressWindow.logSignal.emit(f"{timestamper()} | No data found for {currentYear.year}, falling back to {latestYear.year}!\n")
         # user inform on error -> change
         currentYear = latestYear
         # uses the latest year instead
 
     if not stageFourDateFrame["Date"].dt.to_period("Q").eq(currentQuarter).any():
     # double-check after selection, checks if the current quarter has *some* data in the dataFrame
-        print(f"{timestamper()} | No data found for Q{currentQuarter.quarter} of {currentQuarter.year}, falling back to Q{latestQuarter.quarter} of {latestQuarter.year}!\n")
+        startWin.progressWindow.logSignal.emit(f"{timestamper()} | No data found for Q{currentQuarter.quarter} of {currentQuarter.year}, falling back to Q{latestQuarter.quarter} of {latestQuarter.year}!\n")
         # user inform on error -> change
         currentQuarter = latestQuarter
         # uses the latest quarter instead
@@ -3951,10 +5757,13 @@ def StageFour(liveData: bool):
         # gets the verbose name of the month (10 -> October)
         latestMonthVerbose = latestMonth.strftime("%B")
         # gets the verbose name of the month (6 -> June)
-        print(f"{timestamper()} | No data found for {currentMonthVerbose}, falling back to {latestMonthVerbose}!\n")
+        startWin.progressWindow.logSignal.emit(f"{timestamper()} | No data found for {currentMonthVerbose}, falling back to {latestMonthVerbose}!\n")
         # user inform on error -> change
         currentMonth = latestMonth
         # uses the latest month instead
+
+    startWin.progressWindow.progressSignal.emit(10, 10)
+    # updates the current task progression
 
     compareYear = (currentYear - 1)
     compareQuarter = (currentQuarter - 1)
@@ -3976,13 +5785,13 @@ def StageFour(liveData: bool):
             # grabs a random year from the list
             newCompareYear = pd.Period(year=newCompareYear, freq="Y")
             # turns the year into a time period
-            print(f"{timestamper()} | No data found for comparable year: {compareYear.year}, selected random year: {newCompareYear.year}!\n")
+            startWin.progressWindow.logSignal.emit(f"{timestamper()} | No data found for comparable year: {compareYear.year}, selected random year: {newCompareYear.year}!\n")
             # user inform on error -> change
             compareYear = newCompareYear
             # uses the randomly selected year instead
         else:
         # if there's only one year of data (that should belong to current?)
-            print(f"{timestamper()} | No data found to compare against {currentYear.year}, skipping!\n")
+            startWin.progressWindow.logSignal.emit(f"{timestamper()} | No data found to compare against {currentYear.year}, skipping!\n")
             # user inform on skip
             doComparisonYear = False
             # sets the boolean to False, doesn't allow comparing data that doesn't exist
@@ -3995,13 +5804,13 @@ def StageFour(liveData: bool):
             # forms a list of the quarters that are available, but aren't the currently selected quarter
             newCompareQuarter = random.choice(nonSelectedQuarters)
             # gets a random quarter
-            print(f"{timestamper()} | No data found for comparable quarter: Q{compareQuarter.quarter} of {compareQuarter.year}, selected random quarter: Q{newCompareQuarter.quarter} of {newCompareQuarter.year}!\n")
+            startWin.progressWindow.logSignal.emit(f"{timestamper()} | No data found for comparable quarter: Q{compareQuarter.quarter} of {compareQuarter.year}, selected random quarter: Q{newCompareQuarter.quarter} of {newCompareQuarter.year}!\n")
             # user inform on error -> change
             compareQuarter = newCompareQuarter
             # uses the randomly selected quarter instead
         else:
         # if there's only one quarter of data (that should belong to current?)
-            print(f"{timestamper()} | No data found to compare against Q{currentQuarter.quarter}, skipping!\n")
+            startWin.progressWindow.logSignal.emit(f"{timestamper()} | No data found to compare against Q{currentQuarter.quarter}, skipping!\n")
             # user inform on skip
             doComparisonQuarter = False
             # sets the boolean to False, doesn't allow comparing data that doesn't exist
@@ -4014,13 +5823,13 @@ def StageFour(liveData: bool):
             # forms a list of the months that are available, but aren't the currently selected month
             newCompareMonth = random.choice(nonSelectedMonths)
             # gets a random month
-            print(f"{timestamper()} | No data found for comparable month: {compareMonth.strftime("%B")} of {compareMonth.year}, selected random month: {newCompareMonth.strftime("%B")} of {newCompareMonth.year}!\n")
+            startWin.progressWindow.logSignal.emit(f"{timestamper()} | No data found for comparable month: {compareMonth.strftime("%B")} of {compareMonth.year}, selected random month: {newCompareMonth.strftime("%B")} of {newCompareMonth.year}!\n")
             # user inform on error -> change
             compareMonth = newCompareMonth
             # uses the randomly selected month instead
         else:
         # if there's only one month of data (that should belong to current?)
-            print(f"{timestamper()} | No data found to compare against {currentMonthVerbose}, skipping!\n")
+            startWin.progressWindow.logSignal.emit(f"{timestamper()} | No data found to compare against {currentMonthVerbose}, skipping!\n")
             # user inform on skip
             doComparisonMonth = False
             # sets the boolean to False, doesn't allow comparing data that doesn't exist
@@ -4047,6 +5856,9 @@ def StageFour(liveData: bool):
     currentQuarterProgress = (quarterEnd - currentQuarter.start_time)
     currentMonthProgress = (monthEnd - currentMonth.start_time)
     # calculates how far into the periods the currently selected time periods are
+
+    startWin.progressWindow.progressSignal.emit(11, 10)
+    # updates the current task progression
 
 ### Yearly Data ###
 
@@ -4184,8 +5996,8 @@ def StageFour(liveData: bool):
     }
     # forms a dictionary of some yearly stats
 
-    print(f"{timestamper()} | Statistics for year: {currentYear.year} calculated!\n")
-    # user inform
+    startWin.progressWindow.progressSignal.emit(12, 10)
+    # updates the current task progression
 
 ### Compare Year ###
 
@@ -4246,14 +6058,15 @@ def StageFour(liveData: bool):
         }
         # forms a dictionary of some yearly stats
 
-        print(f"{timestamper()} | Statistics for comparison year: {compareYear.year} calculated!\n")
-        # user inform
     else:
     # no data
         compareYearlyData = {
             "Allow Comparison": False
         }
         # forms a dictionary with False boolean
+
+    startWin.progressWindow.progressSignal.emit(13, 10)
+    # updates the current task progression
 
 ### Quarterly Data ###
 
@@ -4391,8 +6204,8 @@ def StageFour(liveData: bool):
     }
     # forms a dictionary of some quarterly stats
 
-    print(f"{timestamper()} | Statistics for quarter: Q{currentQuarter.quarter} of {currentQuarter.year} calculated!\n")
-    # user inform
+    startWin.progressWindow.progressSignal.emit(14, 10)
+    # updates the current task progression
 
 ### Compare Quarter ###
 
@@ -4453,14 +6266,15 @@ def StageFour(liveData: bool):
         }
         # forms a dictionary of some quarterly stats
 
-        print(f"{timestamper()} | Statistics for comparison quarter: Q{compareQuarter.quarter} of {compareQuarter.year} calculated!\n")
-        # user inform
     else:
     # no data
         compareQuarterlyData = {
             "Allow Comparison": False
         }
         # forms a dictionary with False boolean
+
+    startWin.progressWindow.progressSignal.emit(15, 10)
+    # updates the current task progression
 
 ### Monthly Data ###
 
@@ -4601,6 +6415,9 @@ def StageFour(liveData: bool):
     currentMonthVerbose = currentMonth.strftime("%B")
     # gets the verbose name of the month (10 -> October)
 
+    startWin.progressWindow.progressSignal.emit(16, 10)
+    # updates the current task progression
+
 ### Compare Month ###
 
     if doComparisonMonth:
@@ -4660,15 +6477,15 @@ def StageFour(liveData: bool):
             "New Albums": 0
         }
         # forms a dictionary of some monthly stats
-
-        print(f"{timestamper()} | Statistics for comparison month: {compareMonthVerbose} calculated!\n")
-        # user inform
     else:
     # no data
         compareMonthlyData = {
             "Allow Comparison": False
         }
         # forms a dictionary with False boolean
+
+    startWin.progressWindow.progressSignal.emit(17, 10)
+    # updates the current task progression
 
 ### Month/Year/Quarter/Hour Ranks ###
 
@@ -4702,6 +6519,9 @@ def StageFour(liveData: bool):
     yearRanks = yearRanks.sort_values(by="Year", ascending=False)
     # sorts the values by the year column
 
+    startWin.progressWindow.progressSignal.emit(18, 10)
+    # updates the current task progression
+
     if individualQuarters:
     # if the quarters should be treated as separate per year
         quarterRanks = periodRankDF.groupby(["QPeriod"]).agg(**{"Total Time": ("Duration", "sum"), "Playcount": ("Date", "count")}).reset_index()
@@ -4726,6 +6546,9 @@ def StageFour(liveData: bool):
 
         quarterRanks = quarterRanks.sort_values(by="Quarter", ascending=True)[["Quarter", "Total Time", "Playcount"]]
         # sorts the dataframe by the period (eg. 1, 3, 4...), only stores Quarter | Total Time | Playcount columns (in that order)
+
+    startWin.progressWindow.progressSignal.emit(19, 10)
+    # updates the current task progression
 
     if individualMonths:
     # if the months should be treated as separate per year
@@ -4765,8 +6588,8 @@ def StageFour(liveData: bool):
     hourRanks = hourRanks.sort_values(by="HourNum", ascending=True)[["Hour", "Total Time", "Playcount"]]
     # sorts the dataframe by the values (Playcount or Total Time), only stores Hour | Total Time | Playcount columns (in that order)
 
-    print(f"{timestamper()} | Rankings calculated!\n")
-    # user inform
+    startWin.progressWindow.progressSignal.emit(20, 10)
+    # updates the current task progression
 
 ### User-Configured Info ###
 
@@ -4796,8 +6619,8 @@ def StageFour(liveData: bool):
     offlineData = dict(sorted(offlineData.items(), key=lambda item: item[1], reverse=True))
     # sorts the dictionary by the values (numbers) in descending order
 
-    print(f"{timestamper()} | Spotify states calculated!\n")
-    # user inform
+    startWin.progressWindow.progressSignal.emit(21, 10)
+    # updates the current task progression
 
     extraInfoDict = {
         "Total": totalData,
@@ -4882,8 +6705,8 @@ def StageFour(liveData: bool):
                 dataframe.to_excel(smry, sheet_name=sheetName, index=False)
                 # saves to the excel file with the given sheet name
 
-    print(f"{timestamper()} | Stage 4 complete!\n")
-    # user inform
+    startWin.progressWindow.progressSignal.emit(22, 10)
+    # updates the current task progression
 
     if runCharter:
     # if the boolean is enabled
@@ -4891,8 +6714,10 @@ def StageFour(liveData: bool):
         # runs the next stage
     else:
     # boolean disabled
-        print(f"{timestamper()} | Charting is disabled via config, all tasks complete!")
-        # user inform
+        startWin.show()
+        # re-enables the main window
+        startWin.progressWindow.hide()
+        # hides the progress window
 
 
 
@@ -4903,14 +6728,19 @@ def StageFour(liveData: bool):
 def StageFive(liveData: bool):
     """Stage 5 / Charting function"""
 
+    startWin.progressWindow.taskSignal.emit("Forming chart data...")
+    # updates the current task
+    startWin.progressWindow.currentSignal.emit(5)
+    # updates the overall task progression
+    startWin.progressWindow.progressSignal.emit(0, 1)
+    # updates the current task progression
+
     if liveData:
     # live data means "program ran through summary (stage 4) prior and has data in variables" vs reading from file
         xlsxSheets = excelSheets
         # grabs the stage 4 variable of dictionary of dataframes
         extraInfo = extraInfoDict
         # dictionary that holds extra info from summary (good for single charts / overview info)
-        print(f"\n{timestamper()} | Starting Stage 5: Charting (via variable)\n")
-        # user inform
     else:
     # starting from this stage
         xlsxSheets = pd.read_excel(summaryXlsxPath, sheet_name=None)
@@ -4920,9 +6750,6 @@ def StageFive(liveData: bool):
         # opens the extra info json file
             extraInfo = json.load(eid)
             # grabs the extra info from the json file
-        
-        print(f"\n{timestamper()} | Starting Stage 5: Charting (via file)\n")
-        # user inform
 
     startWin.chartSignal.emit(xlsxSheets, extraInfo)
     # sends the signal with the dictionary of dataframes + dictionary to start the charter class
@@ -4933,53 +6760,47 @@ def StageFive(liveData: bool):
 
 ### Spotify Data File Selection ###
 
-def selectDataZip() -> str:
+def selectDataZip() -> dict[str, Path]:
     """Function to select the zip file"""
 
-    gui = easygui
-    # creates the file selection gui in case it's needed
     dataArray = os.listdir(configFolderPath)
     # stores the list of filenames in the config folder 
     zips = [zipP for zipP in dataArray if zipP.endswith("zip")]
     # checks the directory for files with .zip, used to select the zip file
-    defaultPath = f"{configFolderPath}/*.zip"
-    # forms a default path to guide the user 
 
     if len(zips) == 1:
     # if there's exactly 1 zip file
-        zipPath = os.path.join(configFolderPath, zips[0])
+        zipPath = Path(os.path.join(configFolderPath, zips[0]))
         # forms the path
-        print(f"{timestamper()} | Using .zip file: {zips[0]}")
-        # user inform
-        return zipPath
-        # returns the path to the calling function
+        return {zips[0]: zipPath}
+        # returns the name of the zip + path to the calling function
 
     elif len(zips) > 1:
-    # if there's more than one 
-        zipPath = gui.fileopenbox(title=("Please select your streaming history file"), filetypes=["*.zip"], default=defaultPath)
-        # there is more than one zip file in the directory, user has to choose one
-        return zipPath
-        # returns the path to the calling function
+    # if there's more than one
+        zipDict = {}
+        # empty dict to store zip names : zip paths in
+        for zipFile in zips:
+        # goes through every zip file in the zip file list
+            zipDict[zipFile] = Path(os.path.join(configFolderPath, zipFile))
+            # stores a dictionary reference to each zip file's name and its Path
+        return zipDict
+        # returns the dictionary of zip names + zip paths
 
     elif len(zips) == 0:
     # no zips in folder
-        print(f"{timestamper()} | No .zip files in the folder\n{timestamper()} | Please add your Spotify streaming file to {configFolderPath}")
-        # user inform
-        os.startfile(configFolderPath)
-        # opens the directory where the files need to go to
-        return None
-        # no return (can't)
+        return {}
+        # returns an empty dict
 
     else:
     # Schrödinger's zip files???
-        return None
-        # does nothing because what situation landed you here???
+        return {}
+        # returns an empty dict (how did you get here?)
 
 
 
 ### Processing Start Logic ###
 
-def stageStarter(stage: int):
+def stageStarter(stage: int, spotifyZip: Path):
     """Function to start at a given stage (1-5)"""
     stages = {
         1: StageOne,
@@ -4992,16 +6813,10 @@ def stageStarter(stage: int):
 
     if stage and stage in stages:
     # if a stage was passed, and it's found in the stage dict
-        startWin.hide()
-        # hides the window (console-only from now on)
         if stage == 1:
         # if the stage is 1
-            spotifyZip = selectDataZip()
-            # runs the zip selector, which returns the zip file path (ideally)
-            if spotifyZip:
-            # if a zip was found successfully
-                stages[1](spotifyZip)
-                # runs the first stage with the selected zip file
+            stages[1](spotifyZip)
+            # runs the first stage with the selected zip file
         elif stage < 4:
         # no required info
             stages[stage]()
@@ -5014,14 +6829,17 @@ def stageStarter(stage: int):
         # stage 5 requires confirmation on live data or not
             StageFive(False)
             # calls the fifth stage (charter) with no live data (pulls from file)
-            
+
+
+
+
 
 
 ### Startup ###
 
 startApp = QApplication(sys.argv)
 # base app instance (passes command line arguments)
-startWin = starterWindow()
+startWin = StarterWindow()
 # creates a window instance for the starter window
 sys.exit(startApp.exec())
 # exceutes the app task (runs the QApplication)

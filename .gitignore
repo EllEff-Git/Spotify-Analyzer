@@ -10,5 +10,8 @@ dist
 NOTINCLUDE/
 compiler.py
 installer.py
+temp.py
 SHA.iss
 SHAver.py
+icons/iconBase.xcf
+!icons/dist/
